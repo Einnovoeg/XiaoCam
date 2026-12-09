@@ -127,26 +127,23 @@ static bool loadTLSFromNVS(const char** out_cert, size_t* out_cert_len, const ch
   return (*out_cert != NULL || *out_key != NULL);
 }
 
-// Helper: write server cert/key to NVS
-static void saveTLSToNVS(const char* cert, size_t cert_len, const char* key, size_t key_len) {
-  // NVS has size limits; in practice store truncated or generated certs
+// NVS stores a string in one entry, and that entry has a hard limit just under
+// 4000 bytes. A truncated certificate is worse than none, so refuse anything
+// larger instead of writing half a PEM file.
+static const size_t NVS_TLS_MAX = 3000;
+
+// Helper: write server cert/key to NVS. Returns false when the input is empty
+// or too large to keep whole.
+static bool saveTLSToNVS(const char* cert, size_t cert_len, const char* key, size_t key_len) {
+  if (!cert || !key || cert_len == 0 || key_len == 0) return false;
+  if (cert_len > NVS_TLS_MAX || key_len > NVS_TLS_MAX) return false;
+
   Preferences prefs;
-  prefs.begin("xicamcfg", false);
-  // Store only first NVS_PART_MAX bytes to fit; full cert handled separately
-  const size_t NVS_PART_MAX = 4096;
-  if (cert && cert_len > 0) {
-    char buf[NVS_PART_MAX+1];
-    memcpy(buf, cert, cert_len < NVS_PART_MAX ? cert_len : NVS_PART_MAX);
-    buf[min(cert_len, NVS_PART_MAX)] = 0;
-    prefs.putString(NVS_SERVER_CERT, buf);
-  }
-  if (key && key_len > 0) {
-    char buf[NVS_PART_MAX+1];
-    memcpy(buf, key, key_len < NVS_PART_MAX ? key_len : NVS_PART_MAX);
-    buf[min(key_len, NVS_PART_MAX)] = 0;
-    prefs.putString(NVS_SERVER_KEY, buf);
-  }
+  if (!prefs.begin("xicamcfg", false)) return false;
+  prefs.putString(NVS_SERVER_CERT, cert);
+  prefs.putString(NVS_SERVER_KEY, key);
   prefs.end();
+  return true;
 }
 
 #include "freertos/semphr.h"
@@ -432,9 +429,14 @@ static const framesize_t MOTION_FRAMESIZE = FRAMESIZE_QQVGA; // 160x120
 // =========================
 static httpd_handle_t httpd        = NULL;  // plain HTTP (port 80)
 static httpd_handle_t httpd_secure = NULL;  // HTTPS   (port 443)
+static bool           g_httpsActive = false;  // true when port 443 is listening
+
+// Defined near the settings handlers; the control handler saves through it.
+static void saveAppSettingsToNVS();
 
 // Number of URI handlers we register (keep in sync with registerHandlers()).
-#define XIAOCAM_URI_COUNT 15
+// 9 pages plus 13 API entries (the settings API takes two verbs).
+#define XIAOCAM_URI_COUNT 22
 
 // Set to true once an SD card mounts successfully. When false, the camera
 // and web UI still work; recording/motion are skipped and the /clips and
@@ -924,7 +926,15 @@ static bool motionCheckAndUpdate(uint32_t nowMs) {
 // =========================
 // Web UI (HTML)
 // =========================
-static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+// The UI is a small site, not one long page: a home screen with tiles, and one
+// page per job (live view, camera settings, image tuning, capture, Wi-Fi,
+// Bluetooth, clips). Every page shares the CSS and the small helper script
+// below, and every page except the home screen has a back arrow to "/".
+//
+// Pages are sent in chunks so the whole document never has to sit in one
+// String on the heap.
+
+static const char PAGE_HEAD[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -932,24 +942,26 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <meta name="theme-color" content="#0a0c10">
 <title>XiaoCam</title>
 <style>
-  :root{
-    --bg:#0a0c10; --panel:#11161f; --panel2:#0c1118; --line:#1e2634;
-    --ink:#e7ecf3; --dim:#8b96a8; --amber:#f0a822; --live:#25c06a; --rec:#e5484d;
-    --r:12px;
-  }
+  :root{--bg:#0a0c10;--panel:#11161f;--panel2:#0c1118;--line:#1e2634;
+    --ink:#e7ecf3;--dim:#8b96a8;--amber:#f0a822;--live:#25c06a;--rec:#e5484d;--r:12px}
   *{box-sizing:border-box}
   html,body{margin:0}
   body{background:var(--bg);color:var(--ink);
     font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
     -webkit-text-size-adjust:100%}
-  .wrap{max-width:880px;margin:0 auto;padding:16px 16px 40px}
+  .wrap{max-width:880px;margin:0 auto;padding:14px 16px 40px}
 
-  /* Header: wordmark plus one state pill. */
-  .top{display:flex;align-items:center;gap:10px;padding:4px 0 14px}
-  .mark{width:22px;height:22px;border-radius:50%;border:2px solid var(--amber);position:relative;flex:0 0 auto}
-  .mark::after{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--amber)}
-  .top h1{font-size:17px;letter-spacing:.04em;margin:0;font-weight:600}
-  .top .spacer{flex:1}
+  .bar{display:flex;align-items:center;gap:12px;padding:2px 0 14px}
+  .bar h1{font-size:17px;margin:0;font-weight:600;letter-spacing:.02em}
+  .spacer{flex:1}
+  .back{display:inline-flex;align-items:center;justify-content:center;width:38px;height:38px;
+    border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);
+    text-decoration:none;font-size:18px;line-height:1;flex:0 0 auto}
+  .back:hover{border-color:#2c3a4f;background:#141b26}
+  .back:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+  .brand{width:22px;height:22px;border-radius:50%;border:2px solid var(--amber);position:relative;flex:0 0 auto}
+  .brand::after{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--amber)}
+
   .state{display:inline-flex;align-items:center;gap:7px;font-size:12px;letter-spacing:.08em;
     text-transform:uppercase;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:5px 11px}
   .state i{width:8px;height:8px;border-radius:50%;background:var(--dim);display:block}
@@ -960,10 +972,20 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   @keyframes blink{50%{opacity:.25}}
 
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin:0 0 14px}
-  .panel h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin:0 0 10px;font-weight:600}
+  .panel h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);
+    margin:0 0 10px;font-weight:600}
   .panel h2 span{color:var(--amber);text-transform:none;letter-spacing:0;font-weight:500}
+  p.sub{color:var(--dim);font-size:13px;margin:0 0 10px}
 
-  /* Live view with viewfinder corners. */
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .tile{display:flex;flex-direction:column;gap:6px;padding:14px;border:1px solid var(--line);
+    border-radius:12px;background:var(--panel);color:var(--ink);text-decoration:none;min-height:110px}
+  .tile:hover{border-color:#33425a;background:#141b26}
+  .tile:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+  .tile svg{width:22px;height:22px;stroke:var(--amber);fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+  .tile b{font-size:15px;font-weight:600}
+  .tile em{font-style:normal;font-size:12px;color:var(--dim);line-height:1.4}
+
   .view{position:relative;background:#000;border-radius:var(--r);overflow:hidden;border:1px solid var(--line)}
   #stream{display:block;width:100%;aspect-ratio:4/3;max-height:56vh;object-fit:contain;background:#000}
   .corners::before,.corners::after{content:"";position:absolute;width:18px;height:18px;
@@ -974,72 +996,230 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     background:rgba(0,0,0,.62);color:#dfe6ef;padding:4px 7px;border-radius:6px;
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-  .notice{display:none;margin-top:10px;border:1px solid rgba(240,168,34,.35);
-    background:rgba(240,168,34,.08);color:#f4c877;border-radius:10px;padding:9px 11px;font-size:13px}
-  .notice.on{display:block}
-
   .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);
     border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-top:10px}
   .stats div{background:var(--panel2);padding:8px 10px}
   .stats b{display:block;font-size:15px;font-weight:600}
   .stats span{font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+
   .netline{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:10px;
     padding-top:10px;border-top:1px solid var(--line);font-size:13px;color:var(--dim)}
-  .netline a{margin-left:auto;color:var(--amber);text-decoration:none}
-  .netline a:hover{text-decoration:underline}
 
-  .bar{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:8px;margin-top:12px}
-  button{min-height:44px;background:#182231;color:var(--ink);border:1px solid var(--line);
+  .notice{display:none;margin-top:10px;border:1px solid rgba(240,168,34,.35);
+    background:rgba(240,168,34,.08);color:#f4c877;border-radius:10px;padding:9px 11px;font-size:13px}
+  .notice.on{display:block}
+
+  .bar-buttons{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:8px;margin-top:12px}
+  button,.btnlink{min-height:44px;background:#182231;color:var(--ink);border:1px solid var(--line);
     border-radius:10px;font:inherit;font-size:14px;font-weight:500;cursor:pointer;padding:0 12px;
-    transition:background .12s ease,border-color .12s ease}
-  button:hover{background:#1f2b3d;border-color:#2c3a4f}
+    transition:background .12s ease,border-color .12s ease;display:inline-flex;
+    align-items:center;justify-content:center;text-decoration:none}
+  button:hover,.btnlink:hover{background:#1f2b3d;border-color:#2c3a4f}
   button:active{transform:translateY(1px)}
-  button:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+  button:focus-visible,.btnlink:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
   button.primary{background:var(--amber);border-color:var(--amber);color:#1a1204;font-weight:600}
   button.primary:hover{background:#ffb733}
   button.ghost{background:transparent}
 
   label{display:block;font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);margin:0 0 5px}
-  select{width:100%;min-height:40px;background:var(--panel2);color:var(--ink);
+  select,input,textarea{width:100%;min-height:40px;background:var(--panel2);color:var(--ink);
     border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit;font-size:14px}
-  select:focus-visible,input:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+  textarea{min-height:104px;font:12px/1.4 ui-monospace,Menlo,monospace;resize:vertical}
+  select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
   .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
   .checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:14px}
   .checks label{display:flex;align-items:center;gap:9px;margin:0;text-transform:none;letter-spacing:0;
     font-size:14px;color:var(--ink);min-height:36px;cursor:pointer}
-  .checks input{width:18px;height:18px;accent-color:var(--amber);flex:0 0 auto}
+  .checks input{width:18px;height:18px;accent-color:var(--amber);flex:0 0 auto;min-height:0}
 
   .slider{margin-top:12px}
   .slider .head{display:flex;justify-content:space-between;align-items:baseline}
   .slider .head label{margin:0}
   .slider .head output{font:12px ui-monospace,Menlo,monospace;color:var(--amber)}
-  input[type=range]{width:100%;margin:6px 0 0;accent-color:var(--amber)}
+  input[type=range]{width:100%;margin:6px 0 0;accent-color:var(--amber);min-height:0;padding:0;background:none;border:0}
 
-  #msg{min-height:22px;font-size:14px;margin:12px 2px 0}
-  #msg.ok{color:#59d68f}
-  #msg.err{color:#ff9a9d}
+  .list{display:flex;flex-direction:column;gap:6px}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 12px;
+    border:1px solid var(--line);border-radius:10px;background:var(--panel2);font-size:15px;min-height:48px}
+  .row button{min-height:36px;flex:0 0 auto;padding:0 12px;font-size:13px}
+  .row .weak{color:var(--dim);font-size:12px;white-space:nowrap}
 
-  .links{display:flex;flex-wrap:wrap;gap:18px;font-size:13px;color:var(--dim);margin:18px 2px 0}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}
+  th{color:var(--dim);font-weight:500;font-size:11px;letter-spacing:.06em;text-transform:uppercase}
+  code{font:12px ui-monospace,Menlo,monospace;color:var(--amber)}
+
+  #msg,.msgline{min-height:22px;font-size:14px;margin:12px 2px 0}
+  #msg.ok,.msgline.ok{color:#59d68f}
+  #msg.err,.msgline.err{color:#ff9a9d}
+  .links{display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:var(--dim);margin:18px 2px 0}
   .links a{color:var(--amber);text-decoration:none}
   .links a:hover{text-decoration:underline}
 
   @media(max-width:420px){
     .stats{grid-template-columns:repeat(2,1fr)}
-    .bar{grid-template-columns:1fr 1fr}
-    .bar button.primary{grid-column:1 / -1}
+    .bar-buttons{grid-template-columns:1fr 1fr}
+    .bar-buttons .wide{grid-column:1 / -1}
   }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header class="top">
-    <span class="mark" aria-hidden="true"></span>
-    <h1>XiaoCam</h1>
-    <span class="spacer"></span>
-    <span class="state" id="livepill" title="Current camera state"><i></i><span id="livelbl">Connecting</span></span>
-  </header>
+<script>
+(function(){
+  "use strict";
+  // Shared helpers. Defined before any page content so the page scripts can
+  // use XC right away. The status poller starts from the footer script, once
+  // the pill element exists.
+  const api = async function(path, opts){
+    const r = await fetch(path, Object.assign({credentials:"same-origin"}, opts || {}));
+    if (!r.ok) throw new Error(r.status === 401 ? "Login required. Reload the page." : "HTTP " + r.status);
+    return r;
+  };
+  const $ = function(id){ return document.getElementById(id); };
+  const setPill = function(kind, label){
+    const p = $("pill"); if (!p) return;
+    p.className = "state " + kind;
+    $("pilltxt").textContent = label;
+  };
+  const status = async function(){
+    const j = await (await api("/status")).json();
+    setPill(j.recording ? "rec" : "live", j.recording ? "Recording" : (j.apMode ? "Access point" : "Live"));
+    return j;
+  };
+  window.XC = {
+    api: api, $: $, setPill: setPill, status: status,
+    msg: function(text, cls){ const m = $("msg"); if (m) { m.className = cls || ""; m.textContent = text; } }
+  };
+})();
+</script>
+)rawliteral";
 
+static const char PAGE_FOOT[] PROGMEM = R"rawliteral(
+<nav class="links">
+  <a href="/" title="Back to the main page">Home</a>
+  <a href="/live" title="Live view">Live</a>
+  <a href="/clips" title="Clips on the SD card">Clips</a>
+  <a href="/wifi" title="Wi-Fi and login">Wi-Fi</a>
+  <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
+</nav>
+</div>
+<script>
+(function(){
+  "use strict";
+  if (!window.XC || !XC.$("pill")) return;
+  const tick = function(){ XC.status().catch(function(){ XC.setPill("off", "Offline"); }); };
+  tick(); setInterval(tick, 3000);
+})();
+</script>
+)rawliteral";
+
+// Send the shared top of a page plus its title bar. The home page shows the
+// brand; every other page shows a back arrow to "/".
+static void pageBegin(httpd_req_t *req, const char *title, bool showBack) {
+  httpd_resp_set_type(req, "text/html");
+  httpd_resp_sendstr_chunk(req, PAGE_HEAD);
+  char bar[320];
+  if (showBack) {
+    snprintf(bar, sizeof(bar),
+             "<div class=\"wrap\"><header class=\"bar\">"
+             "<a class=\"back\" href=\"/\" title=\"Back to the main page\" aria-label=\"Back to the main page\">&larr;</a>"
+             "<h1>%s</h1><span class=\"spacer\"></span>"
+             "<span class=\"state\" id=\"pill\"><i></i><span id=\"pilltxt\">Connecting</span></span>"
+             "</header>", title);
+  } else {
+    snprintf(bar, sizeof(bar),
+             "<div class=\"wrap\"><header class=\"bar\">"
+             "<span class=\"brand\" aria-hidden=\"true\"></span><h1>%s</h1><span class=\"spacer\"></span>"
+             "<span class=\"state\" id=\"pill\"><i></i><span id=\"pilltxt\">Connecting</span></span>"
+             "</header>", title);
+  }
+  httpd_resp_sendstr_chunk(req, bar);
+}
+
+// Finish a page: optional page script, shared footer, end of chunked response.
+static esp_err_t pageEnd(httpd_req_t *req, const char *script) {
+  if (script && script[0]) httpd_resp_sendstr_chunk(req, script);
+  httpd_resp_sendstr_chunk(req, PAGE_FOOT);
+  httpd_resp_sendstr_chunk(req, NULL);
+  return ESP_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Home: status summary and the tiles that lead to each page.
+// ---------------------------------------------------------------------------
+static esp_err_t index_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "XiaoCam", false);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <div class="stats">
+      <div><b id="st_rec">--</b><span>Recording</span></div>
+      <div><b id="st_motion">--</b><span>Motion</span></div>
+      <div><b id="st_frames">--</b><span>Frames</span></div>
+      <div><b id="st_sd">--</b><span>SD Card</span></div>
+    </div>
+    <div class="netline"><span id="netmode">--</span><span id="netaddr">--</span></div>
+  </section>
   <section class="panel">
+    <h2>Go to</h2>
+    <div class="tiles">
+      <a class="tile" href="/live" title="Watch the camera and record">
+        <svg viewBox="0 0 24 24"><path d="M9 6l10 6-10 6z"/></svg>
+        <b>Live view</b><em>Watch, record, protect a clip</em></a>
+      <a class="tile" href="/camera" title="Resolution, quality, motion and clip length">
+        <svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="3"/><circle cx="12" cy="13.5" r="3.4"/></svg>
+        <b>Camera</b><em>Resolution and recording</em></a>
+      <a class="tile" href="/tuning" title="Brightness, contrast and the rest of the image controls">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="17" r="2"/></svg>
+        <b>Image tuning</b><em>Brightness, contrast, colour</em></a>
+      <a class="tile" href="/still" title="Save one picture">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M5 18l5-5 4 4 3-3 3 3"/></svg>
+        <b>Capture</b><em>Save one still picture</em></a>
+      <a class="tile" href="/wifi" title="Join a network and set the login">
+        <svg viewBox="0 0 24 24"><path d="M4 9a13 13 0 0116 0M7 13a9 9 0 0110 0M10 17a4 4 0 014 0"/><circle cx="12" cy="20" r="1"/></svg>
+        <b>Wi-Fi</b><em>Network, login, HTTPS</em></a>
+      <a class="tile" href="/bluetooth" title="Bluetooth radio and service">
+        <svg viewBox="0 0 24 24"><path d="M9 5v14l7-4-7-4 7-4"/></svg>
+        <b>Bluetooth</b><em>BLE service and trigger</em></a>
+      <a class="tile" href="/clips" title="Clips stored on the SD card">
+        <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 5v14M17 5v14M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>
+        <b>Clips</b><em>Browse and download</em></a>
+    </div>
+  </section>
+  <div id="msg" role="status" aria-live="polite"></div>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  const $ = XC.$;
+  function fill(j){
+    $("st_rec").textContent = j.recording ? "REC" : "STBY";
+    $("st_motion").textContent = j.motionEnabled ? "ON" : "OFF";
+    $("st_frames").textContent = String(j.frames);
+    $("st_sd").textContent = j.sdAvailable ? "OK" : "NONE";
+    $("netmode").textContent = j.apMode ? "Access point" : "Wi-Fi";
+    $("netaddr").textContent = (j.hostname || "xiaocam.local") + " · " +
+      (j.apMode ? "192.168.4.1" : j.ip) + (j.apMode ? "" : " · " + j.rssi + " dBm");
+  }
+  const tick = function(){ XC.api("/status").then(function(r){ return r.json(); }).then(fill)
+    .catch(function(){ XC.setPill("off", "Offline"); }); };
+  tick(); setInterval(tick, 3000);
+})();
+</script>
+)html");
+
+  return pageEnd(req, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Live view.
+// ---------------------------------------------------------------------------
+static esp_err_t live_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Live view", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
     <div class="view corners">
       <img id="stream" src="/stream" alt="Live camera view">
       <div id="st">Connecting…</div>
@@ -1051,162 +1231,205 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       <div><b id="st_frames">--</b><span>Frames</span></div>
       <div><b id="st_sd">--</b><span>SD Card</span></div>
     </div>
-    <div class="netline">
-      <span id="netmode" title="Network mode">--</span>
-      <span id="netaddr" title="Address of this camera">--</span>
-      <a href="/setup" title="Change the Wi-Fi network">Change Wi-Fi</a>
-    </div>
-    <div class="bar">
-      <button class="primary" id="btnRec" onclick="toggleRecording()" title="Start or stop writing frames to the SD card">Record</button>
-      <button onclick="protectClip()" title="Keep the current clip safe from overwrite">Protect clip</button>
-      <button onclick="toggleMotion()" title="Turn motion-triggered recording on or off">Motion</button>
-      <button onclick="openClips()" title="Open the list of saved clips">Clips</button>
-      <button onclick="captureStill(false)" title="Save one frame as a JPEG on this device">Snapshot</button>
-      <button class="ghost" onclick="downloadCurrent()" title="Download the current clip as a .tar file">Download clip</button>
+    <div class="bar-buttons">
+      <button class="primary" id="btnRec" onclick="rec()" title="Start or stop writing frames to the SD card">Record</button>
+      <button onclick="protect()" title="Keep the current clip safe from overwrite">Protect clip</button>
+      <button onclick="motion()" title="Turn motion-triggered recording on or off">Motion</button>
+      <button onclick="snap()" title="Save one frame as a JPEG on this device">Snapshot</button>
+      <a class="btnlink" href="/clips" title="Open the clip list">Clips</a>
+      <button class="ghost" onclick="dl()" title="Download the current clip as a .tar file">Download clip</button>
     </div>
   </section>
-
-  <section class="panel">
-    <h2>Camera <span id="sensorName"></span></h2>
-    <div class="fields" id="appSettings"></div>
-    <div class="checks" id="appToggles"></div>
-    <div class="bar">
-      <button class="primary" onclick="saveAppSettings()" title="Apply these settings and keep them after a reboot">Save settings</button>
-    </div>
-  </section>
-
-  <section class="panel">
-    <h2>Image tuning</h2>
-    <div id="tuneSliders"></div>
-    <div class="checks" id="tuneToggles"></div>
-    <div class="bar">
-      <button onclick="resetTuning()" title="Set every image control back to its default">Reset tuning</button>
-    </div>
-  </section>
-
-  <section class="panel">
-    <h2>Still capture</h2>
-    <div class="bar">
-      <button class="primary" onclick="captureStill(false)" title="Download one JPEG frame to this device">Save still</button>
-      <button onclick="captureStill(true)" title="Capture one frame, keep a copy on the SD card, and download it">Save still and keep on SD</button>
-    </div>
-    <p class="links">Apps can use <a href="/capture" title="One JPEG frame per request">/capture</a> for a single frame and <a href="/sensor" title="Every current setting as JSON">/sensor</a> for all settings.</p>
-  </section>
-
   <div id="msg" role="status" aria-live="polite"></div>
+)html");
 
-  <nav class="links">
-    <a href="/setup" title="Change the Wi-Fi network and the device login">Setup</a>
-    <a href="/clips" title="Browse clips stored on the SD card">Clips</a>
-    <a href="/status" title="Raw status as JSON">Status JSON</a>
-    <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
-  </nav>
-</div>
-
-<script>
+  httpd_resp_sendstr_chunk(req, R"html(<script>
 (function(){
   "use strict";
-
-  // The camera answers 401 until the user signs in, so every call carries the
-  // browser's cached Basic credentials.
-  async function api(path, opts){
-    const r = await fetch(path, Object.assign({credentials:"same-origin"}, opts || {}));
-    if (!r.ok) {
-      throw new Error(r.status === 401 ? "Login required. Reload the page." : "HTTP " + r.status);
-    }
-    return r;
+  const $ = XC.$;
+  function fill(j){
+    $("st_rec").textContent = j.recording ? "REC" : "STBY";
+    $("st_motion").textContent = j.motionEnabled ? "ON" : "OFF";
+    $("st_frames").textContent = String(j.frames);
+    $("st_sd").textContent = j.sdAvailable ? "OK" : "NONE";
+    $("btnRec").textContent = j.recording ? "Stop recording" : "Record";
+    $("sdbanner").className = "notice" + (j.sdAvailable ? "" : " on");
+    $("st").textContent = "CLIP " + j.clipDir + (j.protected ? " LOCKED" : "") +
+      "  FRAMES " + j.frames + "  THRESHOLD " + j.motionThreshold;
   }
-
-  function $(id){ return document.getElementById(id); }
-  function say(text, cls){ const m = $("msg"); m.className = cls || ""; m.textContent = text; }
-  function setPill(kind, label){
-    $("livepill").className = "state " + kind;
-    $("livelbl").textContent = label;
+  function tick(){
+    XC.api("/status").then(function(r){ return r.json(); }).then(fill)
+      .catch(function(){ $("st").textContent = "Camera not reachable. Check the connection, then reload."; });
   }
-
-  let current = {};
-
-  async function refreshStatus(){
-    try{
-      const j = await (await api("/status")).json();
-      setPill(j.recording ? "rec" : "live", j.recording ? "Recording" : "Live");
-      $("st_rec").textContent = j.recording ? "REC" : "STBY";
-      $("st_motion").textContent = j.motionEnabled ? "ON" : "OFF";
-      $("st_frames").textContent = String(j.frames);
-      $("st_sd").textContent = j.sdAvailable ? "OK" : "NONE";
-      $("btnRec").textContent = j.recording ? "Stop recording" : "Record";
-      $("sdbanner").className = "notice" + (j.sdAvailable ? "" : " on");
-      $("st").textContent = "CLIP " + j.clipDir + (j.protected ? " LOCKED" : "") +
-        "  FRAMES " + j.frames + "  THRESHOLD " + j.motionThreshold;
-      $("netmode").textContent = j.apMode ? "Access point" : "Wi-Fi";
-      $("netaddr").textContent = (j.hostname || "xiaocam.local") + " · " +
-        (j.apMode ? "192.168.4.1" : j.ip) + (j.apMode ? "" : " · " + j.rssi + " dBm");
-    }catch(e){
-      setPill("off", "Offline");
-      $("st").textContent = "Camera not reachable. Check the connection, then reload.";
-    }
-  }
-
-  async function toggleRecording(){
-    try{ await api("/control?action=toggle"); await refreshStatus(); say("Recording changed.", "ok"); }
-    catch(e){ say(e.message, "err"); }
-  }
-
-  async function protectClip(){
+  window.rec = async function(){
+    try{ await XC.api("/control?action=toggle"); tick(); XC.msg("Recording changed.", "ok"); }
+    catch(e){ XC.msg(e.message, "err"); }
+  };
+  window.protect = async function(){
     if (!confirm("Keep the current clip safe from overwrite?")) return;
-    try{ await api("/control?action=protect"); await refreshStatus(); say("Clip protected.", "ok"); }
-    catch(e){ say(e.message, "err"); }
-  }
-
-  async function toggleMotion(){
-    try{ await api("/control?action=motion_toggle"); await refreshStatus(); say("Motion detection changed.", "ok"); }
-    catch(e){ say(e.message, "err"); }
-  }
-
-  function openClips(){ window.open("/clips", "_blank"); }
-
-  async function downloadCurrent(){
-    say("Preparing download…");
+    try{ await XC.api("/control?action=protect"); tick(); XC.msg("Clip protected.", "ok"); }
+    catch(e){ XC.msg(e.message, "err"); }
+  };
+  window.motion = async function(){
+    try{ await XC.api("/control?action=motion_toggle"); tick(); XC.msg("Motion detection changed.", "ok"); }
+    catch(e){ XC.msg(e.message, "err"); }
+  };
+  window.snap = async function(){
+    XC.msg("Capturing…");
     try{
-      const r = await api("/download?clip=current");
+      const r = await XC.api("/capture?save=0");
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = "xiaocam_" + Date.now() + ".jpg";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
+      XC.msg("Still saved (" + Math.round(blob.size / 1024) + " KB).", "ok");
+    }catch(e){ XC.msg("Capture failed. " + e.message, "err"); }
+  };
+  window.dl = async function(){
+    XC.msg("Preparing download…");
+    try{
+      const r = await XC.api("/download?clip=current");
       const blob = await r.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url; a.download = "clip.tar";
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
-      say("Download started.", "ok");
-    }catch(e){ say("Download failed. " + e.message, "err"); }
-  }
+      XC.msg("Download started.", "ok");
+    }catch(e){ XC.msg("Download failed. " + e.message, "err"); }
+  };
+  tick(); setInterval(tick, 2000);
+})();
+</script>
+)html");
 
-  // Option lists mirror the firmware arrays. Values are indices, except the
-  // frame interval which is sent as milliseconds.
-  const RES_OPTS = ["UXGA 2048x1536","SXGA 1600x1200","HD 1280x720","XGA 1024x720",
-                    "SVGA 800x600","VGA 640x480","HQVGA 400x300","QVGA 320x240","QQVGA 160x120"];
+  return pageEnd(req, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Camera settings.
+// ---------------------------------------------------------------------------
+static esp_err_t camera_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Camera", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <h2>Picture and recording <span id="sensorName"></span></h2>
+    <div class="fields" id="appSettings"></div>
+    <div class="checks" id="appToggles"></div>
+    <div class="bar-buttons">
+      <button class="primary" onclick="saveAppSettings()" title="Apply these settings and keep them after a reboot">Save settings</button>
+    </div>
+  </section>
+  <div id="msg" role="status" aria-live="polite"></div>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  const $ = XC.$;
   const QUAL_OPTS = ["10 (best)","11","12","15","18","25","35","50","63 (smallest)"];
   const THRESH_OPTS = ["5 (most sensitive)","10","15","18","20","25","30","35","40 (least sensitive)"];
   const INTERVAL_OPTS = [10,20,50,100,200,500,1000,2000,5000];
+  const FALLBACK_RES = ["QQVGA 160x120","HQVGA 240x176","QVGA 320x240","VGA 640x480",
+    "SVGA 800x600","XGA 1024x768","HD 1280x720","SXGA 1280x1024","UXGA 1600x1200",
+    "QXGA 2048x1536","FHD 1920x1080","QHD 2560x1440","QSXGA 2560x1920","5MP 2592x1944"];
+  let current = {};
 
-  const APP_SELECTS = [
-    {k:"resolutionIndex",   label:"Resolution",       opts:RES_OPTS,
-     hint:"Frame size. Larger frames look better and use more SD space."},
-    {k:"qualityIndex",      label:"JPEG quality",     opts:QUAL_OPTS,
-     hint:"Lower numbers look better and use more SD space."},
-    {k:"motionThreshIndex", label:"Motion threshold", opts:THRESH_OPTS,
-     hint:"How much the picture must change before motion counts."},
-    {k:"frameIntervalMs",   label:"Frame interval",   opts:INTERVAL_OPTS.map(function(v){return v+" ms";}),
-     vals:INTERVAL_OPTS, hint:"Time between frames written to the SD card."},
-    {k:"clipSeconds",       label:"Clip length",       opts:["30 s","60 s","2 min","5 min"],
-     vals:[30,60,120,300], hint:"How long each clip folder runs before the camera starts a new one."}
+  const SELECTS = [
+    {k:"resolutionIndex", label:"Resolution", title:"Frame size. Larger frames look better and use more SD space."},
+    {k:"qualityIndex", label:"JPEG quality", opts:QUAL_OPTS, title:"Lower numbers look better and use more SD space."},
+    {k:"motionThreshIndex", label:"Motion threshold", opts:THRESH_OPTS, title:"How much the picture must change before motion counts."},
+    {k:"frameIntervalMs", label:"Frame interval", opts:INTERVAL_OPTS.map(function(v){return v+" ms";}), vals:INTERVAL_OPTS, title:"Time between frames written to the SD card."},
+    {k:"clipSeconds", label:"Clip length", opts:["30 s","60 s","2 min","5 min"], vals:[30,60,120,300], title:"How long each clip folder runs before a new one starts."}
   ];
-  const APP_TOGGLES = [
-    {k:"motionEnabled", label:"Motion detection", hint:"Record only while something moves."},
-    {k:"bleEnabled",    label:"Bluetooth radio",  hint:"Turn BLE advertising on or off. Applies after a reboot."},
-    {k:"snapshotSave",  label:"Save stills to SD", hint:"Keep a copy of every still on the SD card."}
+  const TOGGLES = [
+    {k:"motionEnabled", label:"Motion detection", title:"Record only while something moves."},
+    {k:"bleEnabled", label:"Bluetooth radio", title:"Turn BLE advertising on or off. Applies after a reboot."},
+    {k:"snapshotSave", label:"Save stills to SD", title:"Keep a copy of every still on the SD card."}
   ];
 
-  // name, label, min, max, step, hint
-  const TUNE_SLIDERS = [
+  function render(){
+    const res = (Array.isArray(current.resolutions) && current.resolutions.length) ? current.resolutions : FALLBACK_RES;
+    $("appSettings").innerHTML = SELECTS.map(function(s){
+      const opts = s.k === "resolutionIndex" ? res : s.opts;
+      return '<div><label for="app_' + s.k + '">' + s.label + '</label>' +
+        '<select id="app_' + s.k + '" title="' + s.title + '">' +
+        opts.map(function(o,i){
+          return '<option value="' + (s.vals ? s.vals[i] : i) + '">' + o + '</option>';
+        }).join("") + "</select></div>";
+    }).join("");
+    $("appToggles").innerHTML = TOGGLES.map(function(t){
+      return '<label title="' + t.title + '"><input type="checkbox" id="app_' + t.k + '"> ' + t.label + "</label>";
+    }).join("");
+  }
+
+  function fill(){
+    SELECTS.forEach(function(s){
+      const el = $("app_" + s.k);
+      if (el && current[s.k] !== undefined) el.value = String(current[s.k]);
+    });
+    TOGGLES.forEach(function(t){
+      const el = $("app_" + t.k);
+      if (el) el.checked = !!current[t.k];
+    });
+    $("sensorName").textContent = current.sensor ? "· " + current.sensor : "";
+  }
+
+  async function load(){
+    try{
+      current = await (await XC.api("/sensor")).json();
+      render(); fill();
+    }catch(e){ XC.msg("Could not read the settings. " + e.message, "err"); }
+  }
+
+  window.saveAppSettings = async function(){
+    const parts = SELECTS.map(function(s){
+      return s.k + "=" + encodeURIComponent($("app_" + s.k).value);
+    }).concat(TOGGLES.map(function(t){
+      return t.k + "=" + ($("app_" + t.k).checked ? 1 : 0);
+    }));
+    XC.msg("Saving…");
+    try{
+      await XC.api("/settings?" + parts.join("&"), {method:"POST"});
+      await load();
+      XC.msg("Settings saved. They stay after a reboot.", "ok");
+    }catch(e){ XC.msg("Save failed. " + e.message, "err"); }
+  };
+
+  load();
+})();
+</script>
+)html");
+
+  return pageEnd(req, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Image tuning.
+// ---------------------------------------------------------------------------
+static esp_err_t tuning_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Image tuning", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <h2>Picture controls</h2>
+    <div id="tuneSliders"></div>
+    <div class="checks" id="tuneToggles"></div>
+    <div class="bar-buttons">
+      <button onclick="resetTuning()" title="Set every image control back to its default">Reset tuning</button>
+    </div>
+  </section>
+  <div id="msg" role="status" aria-live="polite"></div>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  const $ = XC.$;
+  const SLIDERS = [
     ["brightness","Brightness",-2,2,1,"Lighten or darken the picture."],
     ["contrast","Contrast",-2,2,1,"Separate light and dark areas more or less."],
     ["saturation","Saturation",-2,2,1,"Colour strength."],
@@ -1219,7 +1442,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     ["special_effect","Special effect",0,6,1,"Sensor colour effect."],
     ["wb_mode","White balance mode",0,4,1,"Fixed white balance preset."]
   ];
-  const TUNE_TOGGLES = [
+  const TOGGLES = [
     ["awb","Auto white balance","Let the sensor choose white balance."],
     ["awb_gain","AWB gain","Apply the auto white balance gain."],
     ["aec","Auto exposure","Let the sensor choose exposure."],
@@ -1234,177 +1457,347 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     ["vflip","Flip vertically","Flip the picture upside down."],
     ["colorbar","Colour bar","Show the test pattern instead of the camera."]
   ];
-
-  const TUNE_DEFAULTS = {brightness:0,contrast:0,saturation:0,sharpness:0,denoise:0,
+  const DEFAULTS = {brightness:0,contrast:0,saturation:0,sharpness:0,denoise:0,
     ae_level:0,gainceiling:0,agc_gain:0,ae_value:204,special_effect:0,wb_mode:0,
     awb:1,awb_gain:1,aec:1,aec2:0,agc:1,bpc:0,wpc:1,raw_gma:1,lenc:1,dcw:1,
     hmirror:0,vflip:0,colorbar:0};
+  let current = {};
 
-  function buildSelects(){
-    $("appSettings").innerHTML = APP_SELECTS.map(function(s){
-      return '<div><label for="app_' + s.k + '">' + s.label + '</label>' +
-        '<select id="app_' + s.k + '" title="' + s.hint + '">' +
-        s.opts.map(function(o,i){
-          return '<option value="' + (s.vals ? s.vals[i] : i) + '">' + o + '</option>';
-        }).join('') + '</select></div>';
-    }).join('');
-
-    $("appToggles").innerHTML = APP_TOGGLES.map(function(t){
-      return '<label title="' + t.hint + '"><input type="checkbox" id="app_' + t.k + '"> ' + t.label + '</label>';
-    }).join('');
-
-    $("tuneSliders").innerHTML = TUNE_SLIDERS.map(function(t){
+  function render(){
+    $("tuneSliders").innerHTML = SLIDERS.map(function(t){
       return '<div class="slider" title="' + t[5] + '">' +
-        '<div class="head"><label for="tune_' + t[0] + '">' + t[1] + '</label>' +
+        '<div class="head"><label for="tune_' + t[0] + '">' + t[1] + "</label>" +
         '<output id="val_' + t[0] + '"></output></div>' +
         '<input type="range" id="tune_' + t[0] + '" min="' + t[2] + '" max="' + t[3] +
         '" step="' + t[4] + '" oninput="document.getElementById(\'val_' + t[0] +
         '\').value=this.value" onchange="setVar(\'' + t[0] + '\',this.value)"></div>';
-    }).join('');
-
-    $("tuneToggles").innerHTML = TUNE_TOGGLES.map(function(t){
+    }).join("");
+    $("tuneToggles").innerHTML = TOGGLES.map(function(t){
       return '<label title="' + t[2] + '"><input type="checkbox" id="tune_' + t[0] +
-        '" onchange="setVar(\'' + t[0] + '\',this.checked?1:0)"> ' + t[1] + '</label>';
-    }).join('');
+        '" onchange="setVar(\'' + t[0] + '\',this.checked?1:0)"> ' + t[1] + "</label>";
+    }).join("");
   }
 
-  function applyToForm(){
-    APP_SELECTS.forEach(function(s){
-      const el = $("app_" + s.k);
-      if (el && current[s.k] !== undefined) el.value = String(current[s.k]);
-    });
-    APP_TOGGLES.forEach(function(t){
-      const el = $("app_" + t.k);
-      if (el) el.checked = !!current[t.k];
-    });
-    TUNE_SLIDERS.forEach(function(t){
+  function fill(){
+    SLIDERS.forEach(function(t){
       const el = $("tune_" + t[0]);
       if (el && current[t[0]] !== undefined){
         el.value = current[t[0]];
         $("val_" + t[0]).value = current[t[0]];
       }
     });
-    TUNE_TOGGLES.forEach(function(t){
+    TOGGLES.forEach(function(t){
       const el = $("tune_" + t[0]);
       if (el) el.checked = !!current[t[0]];
     });
   }
 
-  // Replace the resolution choices with the ones the fitted sensor reports, so
-  // the page cannot offer a mode the sensor does not support.
-  function applyResolutionOptions(){
-    const list = current.resolutions;
-    if (!Array.isArray(list) || !list.length) return;
-    const sel = $("app_resolutionIndex");
-    if (!sel) return;
-    sel.innerHTML = list.map(function(label, i){
-      return '<option value="' + i + '">' + label + '</option>';
-    }).join("");
+  async function load(){
+    try{
+      current = await (await XC.api("/sensor")).json();
+      render(); fill();
+    }catch(e){ XC.msg("Could not read the settings. " + e.message, "err"); }
   }
 
-  async function loadSettings(){
+  window.setVar = async function(k, v){
     try{
-      current = await (await api("/sensor")).json();
-      applyResolutionOptions();
-      $("sensorName").textContent = current.sensor ? "· " + current.sensor : "";
-      applyToForm();
-    }catch(e){
-      say("Could not read the settings. " + e.message, "err");
-    }
-  }
-
-  async function setVar(k, v){
-    try{
-      await api("/control?var=" + encodeURIComponent(k) + "&val=" + encodeURIComponent(v));
+      await XC.api("/control?var=" + encodeURIComponent(k) + "&val=" + encodeURIComponent(v));
       current[k] = Number(v);
-      say(k.replace(/_/g, " ") + " set to " + v + ".", "ok");
+      XC.msg(k.replace(/_/g, " ") + " set to " + v + ".", "ok");
     }catch(e){
-      say("Could not set " + k.replace(/_/g, " ") + ". " + e.message, "err");
-      await loadSettings();
+      XC.msg("Could not set " + k.replace(/_/g, " ") + ". " + e.message, "err");
+      await load();
     }
-  }
+  };
 
-  async function resetTuning(){
-    say("Resetting tuning…");
-    const keys = Object.keys(TUNE_DEFAULTS);
-    for (let i = 0; i < keys.length; i++) await setVar(keys[i], TUNE_DEFAULTS[keys[i]]);
-    await loadSettings();
-    say("Image tuning is back to defaults.", "ok");
-  }
+  window.resetTuning = async function(){
+    XC.msg("Resetting tuning…");
+    const keys = Object.keys(DEFAULTS);
+    for (let i = 0; i < keys.length; i++) await window.setVar(keys[i], DEFAULTS[keys[i]]);
+    await load();
+    XC.msg("Image tuning is back to defaults.", "ok");
+  };
 
-  async function saveAppSettings(){
-    const parts = APP_SELECTS.map(function(s){
-      return s.k + "=" + encodeURIComponent($("app_" + s.k).value);
-    }).concat(APP_TOGGLES.map(function(t){
-      return t.k + "=" + ($("app_" + t.k).checked ? 1 : 0);
-    }));
-    say("Saving…");
+  load();
+})();
+</script>
+)html");
+
+  return pageEnd(req, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Capture one still.
+// ---------------------------------------------------------------------------
+static esp_err_t still_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Capture", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <h2>One picture</h2>
+    <p class="sub">The camera takes a single JPEG frame. It works with or without an SD card.</p>
+    <div class="bar-buttons">
+      <button class="primary" onclick="shot(false)" title="Download one JPEG frame to this device">Save still</button>
+      <button onclick="shot(true)" title="Capture one frame, keep a copy on the SD card, and download it">Save still and keep on SD</button>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>For apps</h2>
+    <p class="sub">Use <code>/capture</code> for one frame, and <code>/sensor</code> for every current setting. Both need the device login when one is set.</p>
+  </section>
+  <div id="msg" role="status" aria-live="polite"></div>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  window.shot = async function(saveToSd){
+    XC.msg("Capturing…");
     try{
-      await api("/settings?" + parts.join("&"), {method:"POST"});
-      await loadSettings();
-      await refreshStatus();
-      say("Settings saved. They stay after a reboot.", "ok");
-    }catch(e){
-      say("Save failed. " + e.message, "err");
-    }
-  }
-
-  async function captureStill(saveToSd){
-    say("Capturing…");
-    try{
-      const r = await api("/capture?save=" + (saveToSd ? 1 : 0));
+      const r = await XC.api("/capture?save=" + (saveToSd ? 1 : 0));
       const blob = await r.blob();
+      if (!blob.size || blob.type.indexOf("image") !== 0) throw new Error("no picture returned");
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url; a.download = "xiaocam_" + Date.now() + ".jpg";
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
-      say("Still saved (" + Math.round(blob.size / 1024) + " KB).", "ok");
-    }catch(e){
-      say("Capture failed. " + e.message, "err");
-    }
-  }
-
-  // Expose the handlers the inline attributes call.
-  window.toggleRecording = toggleRecording;
-  window.protectClip = protectClip;
-  window.toggleMotion = toggleMotion;
-  window.openClips = openClips;
-  window.downloadCurrent = downloadCurrent;
-  window.saveAppSettings = saveAppSettings;
-  window.resetTuning = resetTuning;
-  window.captureStill = captureStill;
-  window.setVar = setVar;
-
-  buildSelects();
-  loadSettings();
-  refreshStatus();
-  setInterval(refreshStatus, 2000);
+      XC.msg("Still saved (" + Math.round(blob.size / 1024) + " KB).", "ok");
+    }catch(e){ XC.msg("Capture failed. " + e.message, "err"); }
+  };
 })();
 </script>
-</body>
-</html>)rawliteral";
+)html");
 
-// =========================
-// HTTP handlers
-// =========================
-static void saveAppSettingsToNVS();  // defined below; used by control_handler
+  return pageEnd(req, NULL);
+}
 
-static esp_err_t index_handler(httpd_req_t *req) {
+// ---------------------------------------------------------------------------
+// Wi-Fi: network, login, HTTPS certificate. /setup is an alias of this page.
+// ---------------------------------------------------------------------------
+static esp_err_t wifi_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
-  httpd_resp_set_type(req, "text/html");
-  return httpd_resp_send(req, INDEX_HTML, HTTPD_RESP_USE_STRLEN);
+  pageBegin(req, "Wi-Fi", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <h2>This camera</h2>
+    <div class="netline" style="border-top:0;padding-top:0;margin-top:0">
+      <span id="netmode">--</span><span id="netaddr">--</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Join a network</h2>
+    <div class="list" id="list"><div class="row"><span>Scanning…</span></div></div>
+    <div class="bar-buttons">
+      <button class="ghost" onclick="scan()" title="Search for Wi-Fi networks again">Scan again</button>
+    </div>
+    <label for="ssid" style="margin-top:12px">Network name</label>
+    <input id="ssid" placeholder="Network name" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+    <label for="pass">Password</label>
+    <input id="pass" type="password" placeholder="Password" autocomplete="off">
+    <div class="bar-buttons">
+      <button class="primary" onclick="join()" title="Save the network and restart the camera">Save and connect</button>
+    </div>
+    <div id="wmsg" class="msgline" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Device login</h2>
+    <p class="sub">When both fields are set, the camera asks for this login. Leave the password empty to remove it.</p>
+    <label for="user">User name</label>
+    <input id="user" placeholder="User name" autocomplete="username">
+    <label for="passw">Password</label>
+    <input id="passw" type="password" placeholder="Password" autocomplete="new-password">
+    <div class="bar-buttons">
+      <button onclick="saveAuth()" title="Save the login for this camera">Save login</button>
+    </div>
+    <div id="amsg" class="msgline" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="panel">
+    <h2>HTTPS certificate</h2>
+    <p class="sub">Paste a PEM certificate and its private key to start HTTPS on port 443. Each must be 3000 bytes or less. The camera restarts when you save.</p>
+    <label for="cert">Certificate</label>
+    <textarea id="cert" placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false"></textarea>
+    <label for="key">Private key</label>
+    <textarea id="key" placeholder="-----BEGIN PRIVATE KEY-----" spellcheck="false"></textarea>
+    <div class="bar-buttons">
+      <button onclick="saveCert()" title="Store the certificate and restart">Save certificate</button>
+    </div>
+    <div id="cmsg" class="msgline" role="status" aria-live="polite"></div>
+  </section>
+
+  <div id="msg" role="status" aria-live="polite"></div>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  const $ = XC.$;
+  function line(text, cls){ return '<div class="row"><span class="' + (cls || "") + '">' + text + "</span></div>"; }
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+  function note(el, text, cls){ const m = $(el); m.className = "msgline " + (cls || ""); m.textContent = text; }
+
+  async function fillNet(){
+    try{
+      const j = await (await XC.api("/status")).json();
+      $("netmode").textContent = j.apMode ? "Access point" : "Wi-Fi";
+      $("netaddr").textContent = (j.hostname || "xiaocam.local") + " · " +
+        (j.apMode ? "192.168.4.1" : j.ip) + (j.apMode ? "" : " · " + j.rssi + " dBm");
+    }catch(e){ $("netaddr").textContent = "Status unavailable."; }
+  }
+
+  window.scan = async function(){
+    const list = $("list");
+    list.innerHTML = line("Scanning…", "weak");
+    try{
+      const nets = await (await XC.api("/scan")).json();
+      if (!nets.length){ list.innerHTML = line("No networks found. Move the camera closer and scan again.", "weak"); return; }
+      nets.sort(function(a,b){ return b.rssi - a.rssi; });
+      list.innerHTML = nets.map(function(n){
+        const ch = "ch " + n.ch;
+        return '<div class="row"><span>' + (n.lock ? "&#128274; " : "") + esc(n.ssid || "(hidden network)") +
+          '</span><span class="weak">' + n.rssi + " dBm · " + ch + "</span>" +
+          '<button onclick="pick(this.dataset.ssid)" data-ssid="' + esc(n.ssid || "") + '" title="Use this network">Use</button></div>';
+      }).join("");
+    }catch(e){ list.innerHTML = line("Scan failed. " + e.message, "weak"); }
+  };
+
+  window.pick = function(name){ $("ssid").value = name; $("pass").focus(); };
+
+  window.join = async function(){
+    const ssid = $("ssid").value.trim();
+    const pass = $("pass").value;
+    if (!ssid){ note("wmsg", "Enter a network name.", "err"); return; }
+    note("wmsg", "Saving…", "");
+    try{
+      const r = await fetch("/connect?ssid=" + encodeURIComponent(ssid) + "&pass=" + encodeURIComponent(pass),
+                            {credentials: "same-origin"});
+      const text = await r.text();
+      note("wmsg", text || (r.ok ? "Saved." : "Save failed."), r.ok ? "ok" : "err");
+    }catch(e){ note("wmsg", "Saved. The camera is restarting and will join that network.", "ok"); }
+  };
+
+  window.saveAuth = async function(){
+    const user = $("user").value.trim();
+    const pass = $("passw").value;
+    if (!user){ note("amsg", "Enter a user name.", "err"); return; }
+    note("amsg", "Saving…", "");
+    try{
+      const r = await fetch("/setauth?user=" + encodeURIComponent(user) + "&pass=" + encodeURIComponent(pass),
+                            {method: "POST", credentials: "same-origin"});
+      const text = await r.text();
+      note("amsg", text || (r.ok ? "Saved." : "Save failed."), r.ok ? "ok" : "err");
+    }catch(e){ note("amsg", "Save failed. " + e.message, "err"); }
+  };
+
+  window.saveCert = async function(){
+    const cert = $("cert").value.trim();
+    const key = $("key").value.trim();
+    if (cert.length < 100 || key.length < 100){ note("cmsg", "Paste both the certificate and the key.", "err"); return; }
+    if (cert.length > 3000 || key.length > 3000){ note("cmsg", "Each part must be 3000 bytes or less.", "err"); return; }
+    note("cmsg", "Saving…", "");
+    try{
+      const r = await fetch("/setcert", {method: "POST", credentials: "same-origin",
+        headers: {"Content-Type": "application/x-www-form-urlencoded"},
+        body: "cert=" + encodeURIComponent(cert) + "&key=" + encodeURIComponent(key)});
+      const text = await r.text();
+      note("cmsg", text || (r.ok ? "Saved." : "Save failed."), r.ok ? "ok" : "err");
+    }catch(e){ note("cmsg", "Saved. The camera is restarting.", "ok"); }
+  };
+
+  fillNet(); scan(); setInterval(fillNet, 5000);
+})();
+</script>
+)html");
+
+  return pageEnd(req, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Bluetooth (BLE).
+// ---------------------------------------------------------------------------
+static esp_err_t bluetooth_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Bluetooth", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <h2>Radio</h2>
+    <p class="sub" id="blestate">Checking…</p>
+    <div class="bar-buttons">
+      <button class="primary" onclick="toggleBle(true)" title="Turn the Bluetooth radio on and restart">Turn on</button>
+      <button onclick="toggleBle(false)" title="Turn the Bluetooth radio off and restart">Turn off</button>
+    </div>
+    <div id="bmsg" class="msgline" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Service 0xA0A0</h2>
+    <table>
+      <tr><th>Handle</th><th>Use</th><th>Access</th></tr>
+      <tr><td><code>0xA0A1</code></td><td>Motion state</td><td>Notify</td></tr>
+      <tr><td><code>0xA0A2</code></td><td>Clip state</td><td>Notify</td></tr>
+      <tr><td><code>0xA0A3</code></td><td>Capture trigger</td><td>Write</td></tr>
+      <tr><td><code>0xA0A4</code></td><td>Device info</td><td>Read</td></tr>
+    </table>
+    <p class="sub" style="margin-top:10px">The name is <code>XiaoCam</code>. Write any byte to <code>0xA0A3</code> to start a new clip.</p>
+  </section>
+
+  <section class="panel">
+    <h2>Test without a phone</h2>
+    <p class="sub">Start a new clip from this page, the same way the BLE trigger does.</p>
+    <div class="bar-buttons">
+      <button onclick="newClip()" title="Start a new clip now">Start a new clip</button>
+    </div>
+    <div id="msg" role="status" aria-live="polite"></div>
+  </section>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  function note(el, text, cls){ const m = XC.$(el); m.className = "msgline " + (cls || ""); m.textContent = text; }
+  async function fill(){
+    try{
+      const j = await (await XC.api("/status")).json();
+      XC.$("blestate").textContent = j.bleEnabled
+        ? "Bluetooth is on. The camera advertises as XiaoCam while the radio is enabled."
+        : "Bluetooth is off. Turn it on, then restart the camera if it does not appear.";
+    }catch(e){ XC.$("blestate").textContent = "Status unavailable."; }
+  }
+  window.toggleBle = async function(on){
+    note("bmsg", "Saving…", "");
+    try{
+      await XC.api("/settings?bleEnabled=" + (on ? 1 : 0), {method: "POST"});
+      note("bmsg", on ? "Bluetooth is set to on. It starts on the next boot." : "Bluetooth is set to off. It stops on the next boot.", "ok");
+      fill();
+    }catch(e){ note("bmsg", "Could not change it. " + e.message, "err"); }
+  };
+  window.newClip = async function(){
+    try{
+      await XC.api("/control?action=newclip");
+      XC.msg("Started a new clip.", "ok");
+    }catch(e){ XC.msg("Could not start a clip. " + e.message, "err"); }
+  };
+  fill();
+})();
+</script>
+)html");
+
+  return pageEnd(req, NULL);
 }
 
 static esp_err_t status_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
-  char json[400];
+  char json[512];
   bool prot = isClipProtected(g_currentClipDir);
 
   snprintf(json, sizeof(json),
            "{\"recording\":%s,\"motionEnabled\":%s,\"motionUntil\":%lu,"
            "\"clipIndex\":%u,\"clipDir\":\"%s\",\"protected\":%s,\"frames\":%lu,\"maxClips\":%u,\"motionThreshold\":%lu,\"sdAvailable\":%s,"
-           "\"hostname\":\"xiaocam.local\",\"apMode\":%s,\"rssi\":%d,\"ip\":\"%s\"}",
+           "\"hostname\":\"xiaocam.local\",\"bleEnabled\":%s,\"https\":%s,"
+           "\"apMode\":%s,\"rssi\":%d,\"ip\":\"%s\"}",
            g_recordingEnabled ? "true" : "false",
            g_motionEnabled ? "true" : "false",
            (unsigned long)g_motionActiveUntil,
@@ -1415,6 +1808,8 @@ static esp_err_t status_handler(httpd_req_t *req) {
            (unsigned)MAX_CLIPS,
            (unsigned long)MOTION_THRESHOLD,
            g_sdAvailable ? "true" : "false",
+           g_bleEnabled ? "true" : "false",
+           g_httpsActive ? "true" : "false",
            g_apMode ? "true" : "false",
            g_apMode ? 0 : WiFi.RSSI(),
            g_apMode ? WiFi.softAPIP().toString().c_str() : WiFi.localIP().toString().c_str());
@@ -1471,6 +1866,11 @@ static esp_err_t control_handler(httpd_req_t *req) {
       } else if (strcmp(action, "motion_toggle") == 0) {
         g_motionEnabled = !g_motionEnabled;
         Serial.printf("Motion toggled: %s\n", g_motionEnabled ? "ON" : "OFF");
+      } else if (strcmp(action, "newclip") == 0) {
+        // Same action the BLE capture trigger performs.
+        uint8_t nextIdx = (uint8_t)((g_currentClipIndex + 1) % MAX_CLIPS);
+        bool started = startNewClip(nextIdx);
+        Serial.printf("New clip requested: %s\n", started ? g_currentClipDir : "failed");
       } else if (strcmp(action, "motion_threshold") == 0) {
         char v[16] = {0};
         if (httpd_query_key_value(buf, "value", v, sizeof(v)) == ESP_OK) {
@@ -1658,55 +2058,25 @@ static esp_err_t download_handler(httpd_req_t* req) {
 // GET /clips -> browse the clip folders on the SD card.
 // Uses the same dark panel + amber look as the main page so the two screens
 // read as one product.
+// GET /clips -> browse the clip folders on the SD card.
 static esp_err_t clips_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Clips", true);
 
-  String html;
-  html.reserve(9000);
-  html += "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>";
-  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-  html += "<meta name='theme-color' content='#0a0c10'><title>XiaoCam clips</title>";
-  html += "<style>:root{--bg:#0a0c10;--panel:#11161f;--panel2:#0c1118;--line:#1e2634;"
-          "--ink:#e7ecf3;--dim:#8b96a8;--amber:#f0a822}"
-          "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);"
-          "font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif}"
-          ".wrap{max-width:880px;margin:0 auto;padding:16px 16px 40px}"
-          ".top{display:flex;align-items:center;gap:12px;padding:4px 0 14px}"
-          ".mark{width:22px;height:22px;border-radius:50%;border:2px solid var(--amber);position:relative}"
-          ".mark::after{content:'';position:absolute;inset:5px;border-radius:50%;background:var(--amber)}"
-          "h1{font-size:17px;margin:0;font-weight:600}"
-          ".top a{margin-left:auto;font-size:13px;color:var(--amber);text-decoration:none}"
-          ".panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 0 14px}"
-          ".clip h2{font-size:15px;margin:0 0 3px;font-weight:600}"
-          ".meta{font-size:12px;color:var(--dim);margin:0 0 10px}"
-          ".badge{display:inline-block;font-size:10px;letter-spacing:.08em;text-transform:uppercase;"
-          "color:#f4c877;border:1px solid rgba(240,168,34,.4);border-radius:999px;padding:1px 8px;margin-left:8px}"
-          ".shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:6px;margin-top:12px}"
-          ".shots a{display:block;aspect-ratio:4/3;background:var(--panel2);border:1px solid var(--line);"
-          "border-radius:8px;overflow:hidden}"
-          ".shots img{width:100%;height:100%;object-fit:cover;display:block}"
-          "a.btn{display:inline-block;min-height:40px;line-height:40px;padding:0 14px;border-radius:10px;"
-          "background:var(--amber);color:#1a1204;font-weight:600;text-decoration:none;font-size:14px}"
-          "a.btn:hover{background:#ffb733}"
-          ".empty{color:var(--dim);font-size:14px;margin:0}"
-          ".links{display:flex;flex-wrap:wrap;gap:18px;font-size:13px;color:var(--dim);margin-top:8px}"
-          ".links a{color:var(--amber);text-decoration:none}"
-          "</style></head><body><div class='wrap'>";
-  html += "<header class='top'><span class='mark'></span><h1>Saved clips</h1>";
-  html += "<a href='/' title='Back to the camera'>&larr; Camera</a></header>";
-
-  // No card: say so plainly instead of showing an empty list.
   if (!g_sdAvailable) {
-    html += "<section class='panel'><p class='empty'><b>No microSD card found.</b><br>";
-    html += "Insert a card formatted as FAT32 (8-32 GB works best) and reboot the camera. ";
-    html += "Live view and settings still work without a card.</p></section>";
-    html += "<nav class='links'><a href='/'>Camera</a><a href='/setup'>Setup</a></nav>";
-    html += "</div></body></html>";
-    httpd_resp_set_type(req, "text/html");
-    return httpd_resp_send(req, html.c_str(), html.length());
+    httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+      <p class="sub" style="margin:0"><b style="color:var(--ink)">No microSD card found.</b><br>
+      Insert a card formatted as FAT32 (8-32 GB works best) and reboot the camera.
+      Live view and settings still work without a card.</p>
+    </section>
+    <nav class="links"><a href="/">Home</a><a href="/live">Live view</a></nav>
+    )html");
+    return pageEnd(req, NULL);
   }
 
-  // Report how much room is left, so the owner knows when to clear clips.
+  // Free space, so the owner knows when to clear clips.
+  String html;
+  html.reserve(4000);
   {
     uint64_t sdTotal = 0, sdUsed = 0;
     if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
@@ -1715,10 +2085,10 @@ static esp_err_t clips_handler(httpd_req_t *req) {
       xSemaphoreGive(g_sd_mutex);
     }
     char stor[96];
-    snprintf(stor, sizeof(stor), "SD card: %llu MB free of %llu MB",
+    snprintf(stor, sizeof(stor), "%llu MB free of %llu MB",
              (unsigned long long)((sdTotal - sdUsed) / (1024ULL * 1024ULL)),
              (unsigned long long)(sdTotal / (1024ULL * 1024ULL)));
-    html += "<section class='panel'><p class='meta' style='margin:0'>";
+    html += "<section class=\"panel\"><h2>Storage</h2><p class=\"sub\" style=\"margin:0\">";
     html += stor;
     html += "</p></section>";
   }
@@ -1741,7 +2111,6 @@ static esp_err_t clips_handler(httpd_req_t *req) {
     if (!exists) continue;
     anyClip = true;
 
-    // Count the frames first so the header can say how big the clip is.
     int frameCount = 0;
     if (dir && dir.isDirectory()) {
       if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
@@ -1757,34 +2126,46 @@ static esp_err_t clips_handler(httpd_req_t *req) {
       }
     }
 
-    html += "<section class='panel clip'>";
-    html += "<h2>" + String(dirName) + (prot ? "<span class='badge'>Protected</span>" : "") + "</h2>";
-    html += "<p class='meta'>" + String(frameCount) + (frameCount == 1 ? " frame" : " frames") + "</p>";
-    html += "<a class='btn' href='/download?clip=" + String(dirName) +
-            "' title='Download this clip as a .tar archive'>Download clip</a>";
+    html += "<section class=\"panel\">";
+    html += "<h2>Clip ";
+    html += dirName;
+    if (prot) html += " <span>Protected</span>";
+    html += "</h2>";
+    html += "<p class=\"sub\">";
+    html += String(frameCount);
+    html += (frameCount == 1) ? " frame" : " frames";
+    html += "</p>";
+    html += "<div class=\"bar-buttons\"><a class=\"btnlink\" href=\"/download?clip=";
+    html += dirName;
+    html += "\" title=\"Download this clip as a .tar archive\">Download clip</a></div>";
 
-    // Thumbnails for the first few frames; each links to the full JPEG.
-    if (frameCount > 0) {
-      html += "<div class='shots'>";
+    if (frameCount > 0 && dir && dir.isDirectory()) {
+      html += "<div class=\"list\" style=\"margin-top:12px\">";
       int shown = 0;
-      if (dir && dir.isDirectory()) {
-        if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
-          File e;
-          while (shown < 6 && (e = dir.openNextFile())) {
-            bool isDir = e.isDirectory();
-            String nm = e.name();
-            e.close();
-            if (isDir || !nm.endsWith(".jpg")) continue;
-            String full = String(dirName) + "/" + nm;
-            html += "<a href='/file?path=" + full + "' target='_blank' title='Open " + nm + "'>";
-            html += "<img src='/file?path=" + full + "' alt='" + nm + "' loading='lazy'></a>";
-            shown++;
-          }
-          dir.rewindDirectory();
-          xSemaphoreGive(g_sd_mutex);
+      if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+        File e;
+        while (shown < 6 && (e = dir.openNextFile())) {
+          bool isDir = e.isDirectory();
+          String nm = e.name();
+          e.close();
+          if (isDir || !nm.endsWith(".jpg")) continue;
+          String full = String(dirName) + "/" + nm;
+          html += "<div class=\"row\"><span>";
+          html += nm;
+          html += "</span><a class=\"btnlink\" style=\"min-height:36px;padding:0 12px\" href=\"/file?path=";
+          html += full;
+          html += "\" target=\"_blank\" title=\"Open this frame\">Open</a></div>";
+          shown++;
         }
+        dir.rewindDirectory();
+        xSemaphoreGive(g_sd_mutex);
       }
       html += "</div>";
+      if (frameCount > shown) {
+        html += "<p class=\"sub\" style=\"margin:8px 0 0\">Showing the first 6 of ";
+        html += String(frameCount);
+        html += " frames.</p>";
+      }
     }
 
     if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
@@ -1795,16 +2176,12 @@ static esp_err_t clips_handler(httpd_req_t *req) {
   }
 
   if (!anyClip) {
-    html += "<section class='panel'><p class='empty'><b>No clips yet.</b><br>";
-    html += "Recording writes a new clip folder when motion is detected. Press Record on the camera page to try it now.</p></section>";
+    html += "<section class=\"panel\"><p class=\"sub\" style=\"margin:0\"><b style=\"color:var(--ink)\">No clips yet.</b><br>";
+    html += "Recording starts a new clip folder when something moves. Open the live view and press Record to try it now.</p></section>";
   }
 
-  html += "<nav class='links'><a href='/'>Camera</a><a href='/setup'>Setup</a>";
-  html += "<a href='https://buymeacoffee.com/einnovoeg' target='_blank' rel='noopener noreferrer'>Buy me a coffee</a></nav>";
-  html += "</div></body></html>";
-
-  httpd_resp_set_type(req, "text/html");
-  return httpd_resp_send(req, html.c_str(), html.length());
+  httpd_resp_sendstr_chunk(req, html.c_str());
+  return pageEnd(req, NULL);
 }
 
 static esp_err_t stream_handler(httpd_req_t *req) {
@@ -1873,209 +2250,11 @@ static void urlDecode(char* dst, size_t dstLen, const char* src) {
   dst[o] = 0;
 }
 
-static const char SETUP_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0a0c10">
-<title>XiaoCam Setup</title>
-<style>
-  :root{--bg:#0a0c10;--panel:#11161f;--panel2:#0c1118;--line:#1e2634;
-    --ink:#e7ecf3;--dim:#8b96a8;--amber:#f0a822}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);
-    font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
-    -webkit-text-size-adjust:100%}
-  .wrap{max-width:520px;margin:0 auto;padding:20px 16px 44px}
-  .top{display:flex;align-items:center;gap:10px;padding:2px 0 16px}
-  .mark{width:22px;height:22px;border-radius:50%;border:2px solid var(--amber);position:relative;flex:0 0 auto}
-  .mark::after{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--amber)}
-  h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.02em}
-  .top a{margin-left:auto;font-size:13px;color:var(--amber);text-decoration:none}
-  .top a:hover{text-decoration:underline}
-  p.sub{color:var(--dim);margin:0 0 16px;font-size:13px}
-  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 0 14px}
-  .panel h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin:0 0 10px;font-weight:600}
-  .panel h2 span{color:var(--amber);text-transform:none;letter-spacing:0;font-weight:500}
-  label{display:block;font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);margin:12px 0 5px}
-  input{width:100%;min-height:44px;font:inherit;font-size:15px;padding:10px 12px;border-radius:10px;
-    border:1px solid var(--line);background:var(--panel2);color:var(--ink)}
-  input:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
-  button{width:100%;min-height:46px;margin-top:14px;font:inherit;font-size:15px;font-weight:600;
-    border-radius:10px;border:1px solid var(--amber);background:var(--amber);color:#1a1204;cursor:pointer}
-  button:hover{background:#ffb733}
-  button:focus-visible{outline:2px solid #fff;outline-offset:2px}
-  button.ghost{background:transparent;color:var(--ink);border-color:var(--line);font-weight:500}
-  .ap{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 12px;
-    border-radius:10px;background:var(--panel2);border:1px solid var(--line);margin-bottom:6px;cursor:pointer;
-    font:inherit;font-size:15px;color:var(--ink);text-align:left;min-height:48px;width:100%;
-    border-width:1px;font-weight:400}
-  .ap:hover{border-color:#2c3a4f;background:#131a26}
-  .ap strong{font-weight:500}
-  .ap span{color:var(--dim);font-size:12px;white-space:nowrap}
-  .empty{color:var(--dim);font-size:14px;padding:10px 2px}
-  #msg{font-size:14px;margin-top:10px;min-height:20px}
-  .ok{color:#59d68f}.err{color:#ff9a9d}
-  .links{display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:var(--dim);margin-top:6px}
-  .links a{color:var(--amber);text-decoration:none}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header class="top">
-    <span class="mark" aria-hidden="true"></span>
-    <h1>Setup</h1>
-    <a href="/" title="Back to the camera">Back to camera</a>
-  </header>
-  <p class="sub">Pick the Wi-Fi network the camera joins, then set a login for this device.</p>
-
-  <section class="panel">
-    <h2>Wi-Fi networks</h2>
-    <div id="list" class="empty">Scanning…</div>
-    <button class="ghost" onclick="scan()" title="Search for Wi-Fi networks again">Scan again</button>
-  </section>
-
-  <section class="panel">
-    <h2>Join a network</h2>
-    <label for="ssid">Network name</label>
-    <input id="ssid" placeholder="Network name" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
-    <label for="pass">Password</label>
-    <input id="pass" type="password" placeholder="Password" autocomplete="off">
-    <button onclick="go()" title="Save the network and restart the camera">Save and connect</button>
-    <div id="msg" role="status" aria-live="polite"></div>
-  </section>
-
-  <section class="panel">
-    <h2>Device login</h2>
-    <p class="sub" style="margin:0 0 4px">When both fields are set, the camera asks for this login. Leave the password empty to remove the login.</p>
-    <label for="user">User name</label>
-    <input id="user" placeholder="User name" autocomplete="username">
-    <label for="passw">Password</label>
-    <input id="passw" type="password" placeholder="Password" autocomplete="new-password">
-    <button onclick="saveAuth()" title="Save the login for this camera">Save login</button>
-    <div id="amsg" role="status" aria-live="polite"></div>
-  </section>
-
-  <nav class="links">
-    <a href="/" title="Back to the camera">Camera</a>
-    <a href="/clips" title="Browse clips on the SD card">Clips</a>
-    <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
-  </nav>
-</div>
-<script>
-(function(){
-  "use strict";
-
-  function $(id){ return document.getElementById(id); }
-
-  function escapeHtml(s){
-    return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
-  }
-
-  function pick(name){
-    $("ssid").value = name;
-    $("pass").focus();
-  }
-
-  async function scan(){
-    const list = $("list");
-    list.className = "empty";
-    list.textContent = "Scanning…";
-    try{
-      const r = await fetch("/scan", {credentials:"same-origin"});
-      if (!r.ok) throw new Error(r.status === 401 ? "Login required. Reload the page." : "HTTP " + r.status);
-      const nets = await r.json();
-      if (!nets.length){
-        list.textContent = "No networks found. Move the camera closer to the router, then scan again.";
-        return;
-      }
-      nets.sort(function(a,b){ return b.rssi - a.rssi; });
-      list.className = "";
-      list.textContent = "";
-      const frag = document.createDocumentFragment();
-      nets.forEach(function(n){
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "ap";
-        b.title = "Use this network";
-        b.innerHTML = "<strong>" + escapeHtml(n.ssid || "(hidden network)") + "</strong><span>" +
-          (n.lock ? "&#128274; " : "") + n.rssi + " dBm · ch " + n.ch + "</span>";
-        b.onclick = function(){ pick(n.ssid || ""); };
-        frag.appendChild(b);
-      });
-      list.appendChild(frag);
-    }catch(e){
-      list.className = "empty";
-      list.textContent = "Scan failed. " + e.message;
-    }
-  }
-
-  async function go(){
-    const ssid = $("ssid").value.trim();
-    const pass = $("pass").value;
-    const msg = $("msg");
-    if (!ssid){
-      msg.className = "err";
-      msg.textContent = "Enter a network name.";
-      return;
-    }
-    msg.className = "";
-    msg.textContent = "Saving…";
-    try{
-      const r = await fetch("/connect?ssid=" + encodeURIComponent(ssid) + "&pass=" + encodeURIComponent(pass),
-                            {credentials:"same-origin"});
-      const text = await r.text();
-      msg.className = r.ok ? "ok" : "err";
-      msg.textContent = text || (r.ok ? "Saved." : "Save failed.");
-    }catch(e){
-      msg.className = "ok";
-      msg.textContent = "Saved. The camera is restarting and will join that network.";
-    }
-  }
-
-  async function saveAuth(){
-    const user = $("user").value.trim();
-    const pass = $("passw").value;
-    const msg = $("amsg");
-    if (!user){
-      msg.className = "err";
-      msg.textContent = "Enter a user name.";
-      return;
-    }
-    msg.className = "";
-    msg.textContent = "Saving…";
-    try{
-      const r = await fetch("/setauth?user=" + encodeURIComponent(user) + "&pass=" + encodeURIComponent(pass),
-                            {method:"POST", credentials:"same-origin"});
-      const text = await r.text();
-      msg.className = r.ok ? "ok" : "err";
-      msg.textContent = text || (r.ok ? "Saved." : "Save failed.");
-    }catch(e){
-      msg.className = "err";
-      msg.textContent = "Save failed. " + e.message;
-    }
-  }
-
-  window.scan = scan;
-  window.go = go;
-  window.saveAuth = saveAuth;
-  scan();
-})();
-</script>
-</body>
-</html>)rawliteral";
-
+// /setup is kept as an alias of the Wi-Fi page so old links keep working.
 static esp_err_t setup_handler(httpd_req_t *req) {
-  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
-  httpd_resp_set_type(req, "text/html");
-  return httpd_resp_send(req, SETUP_HTML, HTTPD_RESP_USE_STRLEN);
+  return wifi_handler(req);
 }
 
-// POST /setauth?user=NAME&pass=SECRET
-// Stores the login for this device. When a login already exists the request
-// must be authenticated, so a stranger on the AP cannot take the camera over.
-// Sending an empty password clears the login and re-opens the device.
 static esp_err_t setauth_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
 
@@ -2201,6 +2380,80 @@ static const size_t XIAO_SERVER_CERT_LEN = 0;  // length filled from NVS at runt
 // Server private key stored in NVS; populated at first boot or via setup page
 // static const uint8_t XIAO_SERVER_KEY[] = {...};
 static const size_t XIAO_SERVER_KEY_LEN = 0;  // length filled from NVS at runtime
+
+// POST /setcert  (application/x-www-form-urlencoded: cert=<PEM>&key=<PEM>)
+// Stores a certificate and key in NVS, then restarts so the HTTPS server can
+// use them. The body is read into static buffers because 8 KB will not fit on
+// an httpd handler stack (4 KB by default).
+static esp_err_t setcert_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  // 9 KB holds two 3000-byte PEM blocks after URL encoding (3 bytes per
+  // character worst case) plus the field names.
+  static char body[9216];
+
+  int remaining = req->content_len;
+  if (remaining <= 0 || remaining >= (int)sizeof(body)) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body missing or too large");
+    return ESP_FAIL;
+  }
+
+  size_t total = 0;
+  while (remaining > 0) {
+    int got = httpd_req_recv(req, body + total, remaining);
+    if (got <= 0) {
+      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Read failed");
+      return ESP_FAIL;
+    }
+    total += (size_t)got;
+    remaining -= got;
+  }
+  body[total] = '\0';
+
+  // Both fields are URL-encoded. Cut each one at its '&' and decode it in
+  // place, which avoids a second large buffer.
+  char* certField = strstr(body, "cert=");
+  char* keyField  = strstr(body, "key=");
+  if (!certField || !keyField) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "cert and key are required");
+    return ESP_FAIL;
+  }
+  certField += 5;
+  keyField  += 4;
+  {
+    char* amp = strchr(certField, '&');
+    if (amp) *amp = '\0';
+    amp = strchr(keyField, '&');
+    if (amp) *amp = '\0';
+  }
+
+  // Decode in place: the decoded text is never longer than the encoded text,
+  // so this saves two more large buffers.
+  urlDecode(certField, strlen(certField) + 1, certField);
+  urlDecode(keyField, strlen(keyField) + 1, keyField);
+
+  if (!strstr(certField, "BEGIN CERTIFICATE")) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Certificate is not a PEM certificate");
+    return ESP_FAIL;
+  }
+  if (!strstr(keyField, "PRIVATE KEY")) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Key is not a PEM private key");
+    return ESP_FAIL;
+  }
+
+  if (!saveTLSToNVS(certField, strlen(certField), keyField, strlen(keyField))) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                        "Certificate or key is larger than 3000 bytes");
+    return ESP_FAIL;
+  }
+
+  Serial.println("[tls] certificate and key stored; restarting for HTTPS");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_sendstr(req, "Saved. The camera is restarting; HTTPS will start on port 443.");
+  vTaskDelay(pdMS_TO_TICKS(1200));
+  ESP.restart();
+  return ESP_OK;
+}
 
 // Register every route on a given server instance. Each httpd instance keeps
 // its own URI table, so this must run for the HTTP *and* the HTTPS server.
@@ -2519,23 +2772,33 @@ static void registerHandlers(httpd_handle_t server) {
   if (!server) return;
 
     httpd_uri_t uris[] = {
-    { .uri="/",        .method=HTTP_GET, .handler=index_handler,   .user_ctx=NULL },
-    { .uri="/status",  .method=HTTP_GET, .handler=status_handler,  .user_ctx=NULL },
-    { .uri="/control", .method=HTTP_GET, .handler=control_handler, .user_ctx=NULL },
-    { .uri="/stream",  .method=HTTP_GET, .handler=stream_handler,  .user_ctx=NULL },
-    { .uri="/capture", .method=HTTP_GET, .handler=capture_handler, .user_ctx=NULL },
-    { .uri="/sensor",  .method=HTTP_GET, .handler=sensor_handler,  .user_ctx=NULL },
-    { .uri="/clips",   .method=HTTP_GET, .handler=clips_handler,   .user_ctx=NULL },
-    { .uri="/file",    .method=HTTP_GET, .handler=file_handler,    .user_ctx=NULL },
-    { .uri="/download", .method=HTTP_GET, .handler=download_handler, .user_ctx=NULL },
-    // Registered for both verbs: the handler reads the query string either way,
-    // and the UI POSTs. Keeping GET avoids breaking any existing caller.
-    { .uri="/settings", .method=HTTP_GET,  .handler=settings_handler, .user_ctx=NULL },
-    { .uri="/settings", .method=HTTP_POST, .handler=settings_handler, .user_ctx=NULL },
-    { .uri="/setup",   .method=HTTP_GET, .handler=setup_handler,   .user_ctx=NULL },
-    { .uri="/setauth", .method=HTTP_POST, .handler=setauth_handler, .user_ctx=NULL },
-    { .uri="/scan",    .method=HTTP_GET, .handler=scan_handler,    .user_ctx=NULL },
-    { .uri="/connect", .method=HTTP_GET, .handler=connect_handler, .user_ctx=NULL },
+    // Pages
+    { .uri="/",          .method=HTTP_GET, .handler=index_handler,     .user_ctx=NULL },
+    { .uri="/live",      .method=HTTP_GET, .handler=live_handler,      .user_ctx=NULL },
+    { .uri="/camera",    .method=HTTP_GET, .handler=camera_handler,    .user_ctx=NULL },
+    { .uri="/tuning",    .method=HTTP_GET, .handler=tuning_handler,    .user_ctx=NULL },
+    { .uri="/still",     .method=HTTP_GET, .handler=still_handler,     .user_ctx=NULL },
+    { .uri="/wifi",      .method=HTTP_GET, .handler=wifi_handler,      .user_ctx=NULL },
+    { .uri="/bluetooth", .method=HTTP_GET, .handler=bluetooth_handler, .user_ctx=NULL },
+    { .uri="/clips",     .method=HTTP_GET, .handler=clips_handler,     .user_ctx=NULL },
+    // /setup stays as an alias of /wifi, so old links and bookmarks work.
+    { .uri="/setup",     .method=HTTP_GET, .handler=setup_handler,     .user_ctx=NULL },
+
+    // API
+    { .uri="/status",    .method=HTTP_GET, .handler=status_handler,    .user_ctx=NULL },
+    { .uri="/control",   .method=HTTP_GET, .handler=control_handler,   .user_ctx=NULL },
+    { .uri="/stream",    .method=HTTP_GET, .handler=stream_handler,    .user_ctx=NULL },
+    { .uri="/capture",   .method=HTTP_GET, .handler=capture_handler,   .user_ctx=NULL },
+    { .uri="/sensor",    .method=HTTP_GET, .handler=sensor_handler,    .user_ctx=NULL },
+    { .uri="/file",      .method=HTTP_GET, .handler=file_handler,      .user_ctx=NULL },
+    { .uri="/download",  .method=HTTP_GET, .handler=download_handler,  .user_ctx=NULL },
+    // The settings API answers both verbs; the web UI posts.
+    { .uri="/settings",  .method=HTTP_GET,  .handler=settings_handler, .user_ctx=NULL },
+    { .uri="/settings",  .method=HTTP_POST, .handler=settings_handler, .user_ctx=NULL },
+    { .uri="/scan",      .method=HTTP_GET, .handler=scan_handler,      .user_ctx=NULL },
+    { .uri="/connect",   .method=HTTP_GET, .handler=connect_handler,   .user_ctx=NULL },
+    { .uri="/setauth",   .method=HTTP_POST, .handler=setauth_handler,  .user_ctx=NULL },
+    { .uri="/setcert",   .method=HTTP_POST, .handler=setcert_handler,  .user_ctx=NULL },
   };
 
   const size_t count = sizeof(uris) / sizeof(uris[0]);
@@ -2590,9 +2853,11 @@ static void startWebServer() {
   esp_err_t ssl_err = httpd_ssl_start(&httpd_secure, &ssl_config);
   if (ssl_err == ESP_OK) {
     registerHandlers(httpd_secure);
+    g_httpsActive = true;
     Serial.println("HTTPS server started on port 443");
   } else {
     httpd_secure = NULL;
+    g_httpsActive = false;
     Serial.printf("HTTPS start failed: 0x%x\n", ssl_err);
   }
 }

@@ -65,6 +65,7 @@ lens correction / downsize / mirror / flip / colour bar switches.
 
 **Security**
 
+- Separate pages with a back button, so each job has its own screen
 - Per-device login (HTTP Basic auth) stored in NVS, never in the source
 - The device is open until you set a login on the `/setup` page
 - Credentials are compared in constant time
@@ -167,11 +168,20 @@ console (115200 baud) — the IP address is printed at boot.
 
 ## Web pages
 
+The interface is a small set of pages, not one long scroll. Every page has a
+back arrow to the home screen and the same footer links.
+
 | Page | What it is for |
 |---|---|
-| `/` | Live view, record controls, camera settings, image tuning, still capture |
-| `/clips` | Clips on the SD card with thumbnails, free space, download |
-| `/setup` | Wi-Fi scan and join, device login |
+| `/` | Home: state, network, and tiles that lead to each page |
+| `/live` | Live view, record, protect, motion, snapshot, clip download |
+| `/camera` | Resolution, quality, motion threshold, frame interval, clip length, on/off switches |
+| `/tuning` | Brightness, contrast, saturation, sharpness, denoise, exposure, gain, effects, white balance, mirror and flip |
+| `/still` | Save one still picture, with or without the SD card |
+| `/wifi` | Join a network, device login, HTTPS certificate |
+| `/bluetooth` | BLE radio, service table, test trigger |
+| `/clips` | Clips on the SD card: free space, frames, download |
+| `/setup` | Alias of `/wifi`, kept for old links |
 
 ## HTTP API
 
@@ -193,6 +203,8 @@ console (115200 baud) — the IP address is printed at boot.
 | `/scan` | GET | Wi-Fi scan results |
 | `/connect?ssid=…&pass=…` | GET | Save Wi-Fi and restart |
 | `/setauth?user=…&pass=…` | POST | Save or clear the device login |
+| `/setcert` | POST | Save a PEM certificate and key, then restart for HTTPS |
+| `/control?action=newclip` | GET | Start a new clip (same as the BLE trigger) |
 | `/setup` | GET | Setup page |
 
 `/settings` accepts: `resolutionIndex`, `qualityIndex`, `motionThreshIndex`
@@ -227,9 +239,10 @@ This is an honest list. Please read it before you open an issue.
   SD card was inserted during the last test run.
 - **BLE was not tested** with a real phone or a BLE scanner. The service
   compiles and starts, but no client has connected yet.
-- **HTTPS does not start by default.** Port 443 needs a server certificate and
-  key in NVS, and there is no upload page for them yet. Use HTTP on your own
-  network only.
+- **HTTPS does not start by default.** Port 443 needs a certificate and key in
+  NVS. Paste them on the Wi-Fi page (each 3000 bytes or less); the camera
+  restarts and starts HTTPS. This path has not been tested on hardware yet, so
+  use HTTP on your own network only until you check it.
 - **HTTP Basic auth over plain HTTP is not encrypted.** On an open network
   anyone who can watch the traffic can read the login. Add a certificate, or
   use the camera only on a network you trust.
