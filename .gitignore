@@ -1,0 +1,31 @@
+# PlatformIO build output and cache
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Editor and OS files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
+
+# Local agent and session notes (never published)
+AGENTS.md
+SESSIONS.md
+sessions*.md
+.freebuff/
+.workbuddy-ai/
+.unslop-anything/
+
+# Reference copy of the upstream project (not part of this repository)
+Xiao-ESP32-S3-Spy-Cam/
+
+# Unfinished Android client (not published yet)
+android/
+
+# Build artifacts
+*.bin
+*.elf
+*.map
+firmware*.bak

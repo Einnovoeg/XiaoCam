@@ -1,0 +1,2850 @@
+#include <Arduino.h>
+#include "esp_camera.h"
+#include <WiFi.h>
+#include "esp_wifi.h"
+#include <Preferences.h>
+#include <mbedtls/base64.h>
+#include <ESPmDNS.h>
+#include <BLEDevice.h>
+#include <BLEAdvertising.h>
+#include "esp_http_server.h"
+#include "esp_https_server.h"
+#include <SPI.h>
+#include <SD.h>
+#include "freertos/FreeRTOS.h"
+// NVS preference keys for per-device credentials
+#define NVS_AUTH_USERNAME "auth_username"
+#define NVS_AUTH_PASSWORD "auth_password"
+#define NVS_SERVER_CERT "server_cert_pem"
+#define NVS_SERVER_KEY "server_key_pem"
+
+// Helper: read auth credentials from NVS
+static bool loadAuthFromNVS(const char** out_user, const char** out_pass) {
+  static char stored_user[64];
+  static char stored_pass[64];
+  Preferences prefs;
+  if (!prefs.begin("xicamcfg", false)) return false;
+  String user_str = prefs.getString(NVS_AUTH_USERNAME);
+  String pass_str = prefs.getString(NVS_AUTH_PASSWORD);
+  prefs.end();
+  strncpy(stored_user, user_str.c_str(), sizeof(stored_user) - 1);
+  stored_user[sizeof(stored_user) - 1] = '\0';
+  strncpy(stored_pass, pass_str.c_str(), sizeof(stored_pass) - 1);
+  stored_pass[sizeof(stored_pass) - 1] = '\0';
+  if (!stored_user[0] || !stored_pass[0]) return false;
+  *out_user = stored_user;
+  *out_pass = stored_pass;
+  return true;
+}
+
+// Constant-time string compare. Used for credentials so the time taken does
+// not reveal how many leading characters of a guess were correct.
+static bool constantTimeEquals(const char* a, const char* b) {
+  size_t la = strlen(a);
+  size_t lb = strlen(b);
+  if (la != lb) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < la; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+// Send a 401 with a Basic challenge so the browser asks the user to log in.
+static esp_err_t rejectUnauthorized(httpd_req_t *req) {
+  httpd_resp_set_status(req, "401 Unauthorized");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"XiaoCam\", charset=\"UTF-8\"");
+  httpd_resp_send(req, "Authentication required\n", HTTPD_RESP_USE_STRLEN);
+  return ESP_FAIL;
+}
+
+// Verify the HTTP Basic credentials against the values stored in NVS.
+// Returns ESP_OK when the request may proceed.
+//
+// When no credentials are stored yet (first boot, before /setauth) the device
+// is open, so the owner can configure it. As soon as a username and password
+// are saved, every protected page and API call needs them.
+static esp_err_t nvs_check_auth(httpd_req_t *req) {
+  const char* user = NULL;
+  const char* pass = NULL;
+  if (!loadAuthFromNVS(&user, &pass)) {
+    return ESP_OK;  // not configured yet
+  }
+
+  char auth[192];
+  if (httpd_req_get_hdr_value_str(req, "Authorization", auth, sizeof(auth)) != ESP_OK) {
+    return rejectUnauthorized(req);
+  }
+  if (strncmp(auth, "Basic ", 6) != 0) {
+    return rejectUnauthorized(req);
+  }
+
+  // Decode "Basic base64(user:password)" and compare with the stored pair.
+  unsigned char decoded[192];
+  size_t dlen = 0;
+  int rc = mbedtls_base64_decode(decoded, sizeof(decoded) - 1, &dlen,
+                                 (const unsigned char*)auth + 6, strlen(auth + 6));
+  if (rc != 0) {
+    return rejectUnauthorized(req);
+  }
+  decoded[dlen] = '\0';
+
+  char expected[192];
+  snprintf(expected, sizeof(expected), "%s:%s", user, pass);
+  if (!constantTimeEquals((const char*)decoded, expected)) {
+    return rejectUnauthorized(req);
+  }
+  return ESP_OK;
+}
+
+
+// Helper: write auth credentials to NVS
+static void saveAuthToNVS(const char* user, const char* pass) {
+  Preferences prefs;
+  prefs.begin("xicamcfg", false);
+  prefs.putString(NVS_AUTH_USERNAME, user ? user : "");
+  prefs.putString(NVS_AUTH_PASSWORD, pass ? pass : "");
+  prefs.end();
+}
+
+// Helper: read server cert/key from NVS
+static bool loadTLSFromNVS(const char** out_cert, size_t* out_cert_len, const char** out_key, size_t* out_key_len) {
+  static char stored_cert[8192];
+  static char stored_key[8192];
+  Preferences prefs;
+  if (!prefs.begin("xicamcfg", false)) return false;
+  String cert_str = prefs.getString(NVS_SERVER_CERT);
+  String key_str = prefs.getString(NVS_SERVER_KEY);
+  prefs.end();
+  strncpy(stored_cert, cert_str.c_str(), sizeof(stored_cert) - 1);
+  stored_cert[sizeof(stored_cert) - 1] = '\0';
+  strncpy(stored_key, key_str.c_str(), sizeof(stored_key) - 1);
+  stored_key[sizeof(stored_key) - 1] = '\0';
+  if (!stored_cert[0] && !stored_key[0]) return false;
+  if (stored_cert[0]) { *out_cert = stored_cert; *out_cert_len = strlen(stored_cert); }
+  else { *out_cert = NULL; *out_cert_len = 0; }
+  if (stored_key[0]) { *out_key = stored_key; *out_key_len = strlen(stored_key); }
+  else { *out_key = NULL; *out_key_len = 0; }
+  return (*out_cert != NULL || *out_key != NULL);
+}
+
+// Helper: write server cert/key to NVS
+static void saveTLSToNVS(const char* cert, size_t cert_len, const char* key, size_t key_len) {
+  // NVS has size limits; in practice store truncated or generated certs
+  Preferences prefs;
+  prefs.begin("xicamcfg", false);
+  // Store only first NVS_PART_MAX bytes to fit; full cert handled separately
+  const size_t NVS_PART_MAX = 4096;
+  if (cert && cert_len > 0) {
+    char buf[NVS_PART_MAX+1];
+    memcpy(buf, cert, cert_len < NVS_PART_MAX ? cert_len : NVS_PART_MAX);
+    buf[min(cert_len, NVS_PART_MAX)] = 0;
+    prefs.putString(NVS_SERVER_CERT, buf);
+  }
+  if (key && key_len > 0) {
+    char buf[NVS_PART_MAX+1];
+    memcpy(buf, key, key_len < NVS_PART_MAX ? key_len : NVS_PART_MAX);
+    buf[min(key_len, NVS_PART_MAX)] = 0;
+    prefs.putString(NVS_SERVER_KEY, buf);
+  }
+  prefs.end();
+}
+
+#include "freertos/semphr.h"
+
+// =========================
+// USER SETTINGS
+// =========================
+// =========================
+// WiFi credentials (stored in NVS, set via the /setup page)
+// =========================
+// No network is baked into the firmware: the device starts its own access
+// point and the owner picks a network on the /setup page.
+static const char* DEFAULT_SSID = "";
+static const char* DEFAULT_PASS = "";
+
+static String g_ssid = DEFAULT_SSID;
+static String g_pass = DEFAULT_PASS;
+
+// Fallback access point — started automatically if the station connection
+// fails, so the camera is always reachable (connect a phone to this SSID).
+const char* AP_SSID = "XiaoCam";
+const char* AP_PASS = "xiaocam123";   // must be >= 8 chars
+static bool g_apMode = false;
+
+// BLE characteristic pointers (set in setup, used in loop)
+static BLECharacteristic* pMotionChar = nullptr;
+static BLECharacteristic* pClipChar = nullptr;
+static BLECharacteristic* pTriggerChar = nullptr;
+  static BLECharacteristic* pInfoChar = nullptr;
+
+// Application settings (persisted in NVS)
+
+static bool g_motionEnabled = true;
+static uint8_t g_resolutionIndex = 5;   // VGA (640x480) index (0-8)
+static uint8_t g_qualityIndex = 3;     // Quality 15 (index 3, range 10-63)
+static uint8_t g_motionThreshIndex = 3; // Motion threshold 18 (index 3, range 5-40)
+static uint16_t g_frameIntervalMs = 100; // Frame interval in ms (10-5000)
+static bool g_bleEnabled = true;        // BLE radio on/off toggle
+static bool g_snapshotSaveEnabled = true; // Save still captures to SD if available
+static uint16_t g_clipDurationSec = 60;   // length of one clip folder, in seconds
+
+// ---------------------------------------------------------------------------
+// Image / sensor tuning
+// ---------------------------------------------------------------------------
+// Motion detection reconfigures the sensor to grayscale and back, and the
+// OV2640 driver resets its registers on a pixformat change. Every restore into
+// JPEG mode therefore re-applies this entire block, otherwise a motion check
+// would silently discard whatever the user configured.
+struct SensorSettings {
+  int8_t   brightness     = 0;     // -2..2
+  int8_t   contrast       = 0;     // -2..2
+  int8_t   saturation     = 0;     // -2..2
+  int8_t   sharpness      = 0;     // -3..3
+  int8_t   denoise        = 0;     // 0..8
+  int8_t   ae_level       = 0;     // -2..2
+  uint8_t  special_effect = 0;     // 0..6
+  uint8_t  wb_mode        = 0;     // 0..4
+  uint8_t  gainceiling    = 0;     // 0..6
+  uint8_t  agc_gain       = 0;     // 0..30
+  int16_t  ae_value       = 204;   // 0..1200
+  bool     awb            = true;  // auto white balance
+  bool     awb_gain       = true;
+  bool     aec            = true;  // auto exposure control
+  bool     aec2           = false; // DSP auto exposure
+  bool     agc            = true;  // auto gain control
+  bool     bpc            = false; // black pixel correction
+  bool     wpc            = true;  // white pixel correction
+  bool     raw_gma        = true;
+  bool     lenc           = true;  // lens correction
+  bool     dcw            = true;  // downsize enable
+  bool     hmirror        = false;
+  bool     vflip          = false;
+  bool     colorbar       = false;
+};
+static SensorSettings g_sensor;
+
+// NVS persistence for the tuning block. The magic + size check means a firmware
+// that adds fields simply falls back to defaults instead of reading garbage.
+static const uint32_t SENSOR_BLOB_MAGIC = 0x58435331;  // "XCS1"
+struct SensorBlob {
+  uint32_t       magic;
+  SensorSettings s;
+};
+
+static uint32_t g_snapshotCounter = 0;
+
+// Recording behavior
+static const uint8_t  MAX_CLIPS          = 10;             // keep last N clip folders (unless protected)
+// Clip length is a user setting; see g_clipDurationSec.
+
+// Camera settings (normal mode: stream + record JPEG)
+static const framesize_t CAMERA_FRAMESIZE = FRAMESIZE_VGA; // 640x480
+
+// Camera option arrays for settings
+static const framesize_t CAMERA_FRAMESIZE_OPTIONS[] = {
+  FRAMESIZE_UXGA,  // 0: 2048x1536
+  FRAMESIZE_SXGA,  // 1: 1600x1200
+  FRAMESIZE_HD,    // 2: 1280x720
+  FRAMESIZE_XGA,   // 3: 1024x720
+  FRAMESIZE_SVGA,  // 4: 800x600
+  FRAMESIZE_VGA,   // 5: 640x480
+  FRAMESIZE_HQVGA, // 6: 400x300
+  FRAMESIZE_QVGA,  // 7: 320x240
+  FRAMESIZE_QQVGA  // 8: 160x120
+};
+
+static const int CAMERA_QUALITY_OPTIONS[] = {
+  10, 11, 12, 15, 18, 25, 35, 50, 63  // 9 options, index 0-8
+};
+
+static const int CAMERA_MOTION_THRESHOLD_OPTIONS[] = {
+  5, 10, 15, 18, 20, 25, 30, 35, 40  // 9 options, index 0-8
+};
+// Available: FRAMESIZE_QQVGA(160x120)=10, FRAMESIZE_QVGA(320x240)=9, FRAMESIZE_HQVGA(400x300)=8,
+//             FRAMESIZE_VGA(640x480)=6, FRAMESIZE_SVGA(800x600)=5, FRAMESIZE_XGA(1024x720)=4,
+//             FRAMESIZE_HD(1280x720)=3, FRAMESIZE_SXGA(1600x1200)=2, FRAMESIZE_UXGA(2048x1536)=1
+static const int CAMERA_JPEG_QUALITY      = 15;             // 10-63 (lower=better), default 15
+// Typical: 15-20 for outdoor, 10-12 for low-light
+static const int CAMERA_FB_COUNT          = 2;
+
+// Motion detection settings
+static const uint32_t MOTION_CHECK_MS    = 250;            // how often to check
+static uint32_t MOTION_THRESHOLD         = 18;             // higher = less sensitive
+static const uint32_t POST_MOTION_MS     = 10UL * 1000UL;  // keep recording this long after motion stops
+
+// Motion capture mode (for detection only)
+static const framesize_t MOTION_FRAMESIZE = FRAMESIZE_QQVGA; // 160x120
+
+// SD (SPI) pins for XIAO ESP32-S3
+#define SD_CS    21
+#define SD_MOSI  9
+#define SD_MISO  8
+#define SD_SCK   7
+
+// =========================
+// XIAO ESP32-S3 Sense camera pins
+// =========================
+#define PWDN_GPIO_NUM     -1
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM     10
+#define SIOD_GPIO_NUM     40
+#define SIOC_GPIO_NUM     39
+#define Y9_GPIO_NUM       48
+#define Y8_GPIO_NUM       11
+#define Y7_GPIO_NUM       12
+#define Y6_GPIO_NUM       14
+#define Y5_GPIO_NUM       16
+#define Y4_GPIO_NUM       18
+#define Y3_GPIO_NUM       17
+#define Y2_GPIO_NUM       15
+#define VSYNC_GPIO_NUM    38
+#define HREF_GPIO_NUM     47
+#define PCLK_GPIO_NUM     13
+
+// =========================
+// Globals
+// =========================
+static httpd_handle_t httpd        = NULL;  // plain HTTP (port 80)
+static httpd_handle_t httpd_secure = NULL;  // HTTPS   (port 443)
+
+// Number of URI handlers we register (keep in sync with registerHandlers()).
+#define XIAOCAM_URI_COUNT 15
+
+// Set to true once an SD card mounts successfully. When false, the camera
+// and web UI still work; recording/motion are skipped and the /clips and
+// /download endpoints report the card as missing.
+static bool     g_sdAvailable     = false;
+
+static bool     g_recordingEnabled = true;
+static uint8_t  g_currentClipIndex = 0;
+static uint32_t g_clipStartMs      = 0;
+static uint32_t g_lastFrameMs      = 0;
+static uint32_t g_frameCounter     = 0;
+
+static uint32_t g_lastMotionCheckMs = 0;
+static uint32_t g_motionActiveUntil = 0;
+
+static char g_currentClipDir[16] = {0}; // "/rec_000"
+
+// Motion buffer (QQVGA 160x120 = 19200 bytes)
+static uint8_t* g_prevGray = nullptr;
+static size_t   g_prevGrayLen = 0;
+
+// Mutexes: SD and camera are shared between the main loop, HTTP server
+// tasks, and motion detection. All access must be serialized.
+static SemaphoreHandle_t g_sd_mutex    = xSemaphoreCreateMutex();
+static SemaphoreHandle_t g_cam_mutex   = xSemaphoreCreateMutex();
+
+
+// =========================
+// Helpers: SD / filesystem
+// =========================
+static void makeClipDirName(uint8_t idx, char* out, size_t outLen) {
+  snprintf(out, outLen, "/rec_%03u", (unsigned)idx);
+}
+
+// Caller must hold g_sd_mutex (or otherwise serialize SD access).
+static bool isClipProtectedUnlocked(const char* clipDir) {
+  if (!g_sdAvailable) return false;
+  if (!clipDir || !clipDir[0]) return false;
+  String p = String(clipDir) + "/PROTECT";
+  return SD.exists(p.c_str());
+}
+
+static bool isClipProtected(const char* clipDir) {
+  if (!g_sdAvailable) return false;
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) return false;
+  bool prot = isClipProtectedUnlocked(clipDir);
+  xSemaphoreGive(g_sd_mutex);
+  return prot;
+}
+
+static bool ensureDir(const char* path) {
+  if (!g_sdAvailable) return false;
+  if (SD.exists(path)) return true;
+  return SD.mkdir(path);
+}
+
+// Internal: caller must hold g_sd_mutex (recursive-safe, no locking inside)
+static bool _deleteDirectoryRecursiveUnlocked(const char* dirPath) {
+  if (!g_sdAvailable) return false;
+  File dir = SD.open(dirPath);
+  if (!dir) return false;
+  if (!dir.isDirectory()) {
+    dir.close();
+    return false;
+  }
+
+  File entry;
+  while ((entry = dir.openNextFile())) {
+    String fullPath = String(dirPath) + "/" + entry.name();
+    if (entry.isDirectory()) {
+      entry.close();
+      _deleteDirectoryRecursiveUnlocked(fullPath.c_str());
+    } else {
+      entry.close();
+      SD.remove(fullPath.c_str());
+    }
+  }
+  dir.close();
+
+  return SD.rmdir(dirPath);
+}
+
+static bool deleteDirectoryRecursive(const char* dirPath) {
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) return false;
+  bool ok = _deleteDirectoryRecursiveUnlocked(dirPath);
+  xSemaphoreGive(g_sd_mutex);
+  return ok;
+}
+
+static bool deleteOldestUnprotectedClipToMakeRoom(uint8_t targetIndexToOverwrite) {
+  if (!g_sdAvailable) return true; // pretend rotation ok; we just skip recording
+  char dirName[16];
+  makeClipDirName(targetIndexToOverwrite, dirName, sizeof(dirName));
+
+  if (!SD.exists(dirName)) return true;
+
+  if (isClipProtected(dirName)) {
+    // delete any other unprotected clip
+    for (uint8_t i = 0; i < MAX_CLIPS; i++) {
+      char scanDir[16];
+      makeClipDirName(i, scanDir, sizeof(scanDir));
+      if (SD.exists(scanDir) && !isClipProtected(scanDir)) {
+        return deleteDirectoryRecursive(scanDir);
+      }
+    }
+    // all protected
+    return false;
+  }
+
+  return deleteDirectoryRecursive(dirName);
+}
+
+static bool startNewClip(uint8_t newIndex) {
+  if (!g_sdAvailable) {
+    // Nothing to record into; keep indices stable so future SD mount still
+    // works (clip start timestamp resets to now so rotation schedules correctly).
+    g_currentClipIndex = newIndex;
+    makeClipDirName(g_currentClipIndex, g_currentClipDir, sizeof(g_currentClipDir));
+    g_frameCounter = 0;
+    g_clipStartMs  = millis();
+    return true;
+  }
+  if (!deleteOldestUnprotectedClipToMakeRoom(newIndex)) {
+    Serial.println("ERROR: All clips protected or cannot free space; cannot rotate.");
+    return false;
+  }
+
+  g_currentClipIndex = newIndex;
+  makeClipDirName(g_currentClipIndex, g_currentClipDir, sizeof(g_currentClipDir));
+
+  if (!ensureDir(g_currentClipDir)) {
+    Serial.println("ERROR: Failed to create clip directory.");
+    return false;
+  }
+
+  g_frameCounter = 0;
+  g_clipStartMs  = millis();
+
+  Serial.printf("Started clip: %s\n", g_currentClipDir);
+  return true;
+}
+
+// BLE write callback for capture trigger
+class TriggerWriteCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) override {
+    String value = pChar->getValue();
+    if (value.length() > 0) {
+      // Write received - trigger a new clip
+      uint8_t nextIdx = (g_currentClipIndex + 1) % MAX_CLIPS;
+      startNewClip(nextIdx);
+      Serial.println("Capture trigger via BLE");
+    }
+  }
+};
+
+static bool saveCurrentFrameAsJpg(camera_fb_t* fb) {
+  if (!fb || fb->format != PIXFORMAT_JPEG) return true; // nothing to drop without SD
+  if (!g_sdAvailable) return true; // recording is disabled; silently skip frame
+  if (!g_snapshotSaveEnabled) return true; // snapshot saving disabled
+
+  char path[64];
+  snprintf(path, sizeof(path), "%s/frame_%06lu.jpg", g_currentClipDir, (unsigned long)g_frameCounter);
+
+  // Keep the whole open/write/close sequence under the SD lock; letting other
+  // tasks (HTTP, tar download) touch the card mid-write corrupts FatFS.
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) return false;
+  File f = SD.open(path, FILE_WRITE);
+  size_t written = 0;
+  if (f) {
+    written = f.write(fb->buf, fb->len);
+    f.close();
+    if (written != fb->len) SD.remove(path);
+  }
+  xSemaphoreGive(g_sd_mutex);
+
+  if (!f || written != fb->len) return false;
+
+  g_frameCounter++;
+  return true;
+}
+
+// =========================
+// TAR streaming (single-click download)
+// =========================
+static void tarOctal(char* out, size_t outLen, uint32_t val) {
+  // tar numeric fields are octal, NUL or space terminated
+  // ensure fixed width with leading zeros
+  snprintf(out, outLen, "%0*o", (int)(outLen - 1), (unsigned)val);
+}
+
+static void tarChecksum(char* header) {
+  // checksum field treated as spaces while computing
+  memset(header + 148, ' ', 8);
+  uint32_t sum = 0;
+  for (int i = 0; i < 512; i++) sum += (uint8_t)header[i];
+  // write checksum as octal, then NUL + space
+  snprintf(header + 148, 8, "%06o", (unsigned)sum);
+  header[154] = '\0';
+  header[155] = ' ';
+}
+
+static bool tarSendHeader(httpd_req_t* req, const char* name, uint32_t size, char typeflag) {
+  char h[512];
+  memset(h, 0, sizeof(h));
+
+  // name (100)
+  strncpy(h, name, 100);
+
+  // mode, uid, gid
+  strncpy(h + 100, "0000777", 7);
+  strncpy(h + 108, "0000000", 7);
+  strncpy(h + 116, "0000000", 7);
+
+  // size (12), mtime (12)
+  tarOctal(h + 124, 12, size);
+  tarOctal(h + 136, 12, (uint32_t)time(NULL));
+
+  // typeflag
+  h[156] = typeflag;
+
+  // magic + version
+  memcpy(h + 257, "ustar", 5);
+  memcpy(h + 263, "00", 2);
+
+  tarChecksum(h);
+
+  return (httpd_resp_send_chunk(req, h, 512) == ESP_OK);
+}
+
+static bool tarSendFile(httpd_req_t* req, const char* tarName, const char* sdPath) {
+  // SD access is serialized per call so a long download does not block the
+  // recorder for its whole duration, but no two tasks touch FatFS at once.
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) return false;
+  File f = SD.open(sdPath, FILE_READ);
+  uint32_t size = f ? (uint32_t)f.size() : 0;
+  xSemaphoreGive(g_sd_mutex);
+  if (!f) return false;
+
+  if (!tarSendHeader(req, tarName, size, '0')) {
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+      f.close();
+      xSemaphoreGive(g_sd_mutex);
+    }
+    return false;
+  }
+
+  uint8_t buf[512];
+  uint32_t sent = 0;
+  bool ok = true;
+  while (sent < size) {
+    int n = 0;
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) { ok = false; break; }
+    n = f.read(buf, sizeof(buf));
+    xSemaphoreGive(g_sd_mutex);
+
+    if (n <= 0) { ok = false; break; }
+    if (httpd_resp_send_chunk(req, (const char*)buf, n) != ESP_OK) { ok = false; break; }
+    sent += (uint32_t)n;
+  }
+
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+    f.close();
+    xSemaphoreGive(g_sd_mutex);
+  }
+
+  if (!ok || sent != size) return false;
+
+  // pad to 512 boundary
+  uint32_t pad = (512 - (size % 512)) % 512;
+  if (pad) {
+    char z[512];
+    memset(z, 0, sizeof(z));
+    if (httpd_resp_send_chunk(req, z, pad) != ESP_OK) return false;
+  }
+
+  return true;
+}
+
+// =========================
+// Sensor tuning
+// =========================
+static inline long clampLong(long v, long lo, long hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Push the whole tuning block into the sensor. Not every setter is implemented
+// on every sensor (they return non-zero when unsupported); that is not fatal,
+// so failures are deliberately ignored rather than aborting the restore.
+static void applySensorSettings(sensor_t* s) {
+  if (!s) return;
+  s->set_brightness(s, g_sensor.brightness);
+  s->set_contrast(s, g_sensor.contrast);
+  s->set_saturation(s, g_sensor.saturation);
+  s->set_sharpness(s, g_sensor.sharpness);
+  s->set_denoise(s, g_sensor.denoise);
+  s->set_ae_level(s, g_sensor.ae_level);
+  s->set_special_effect(s, g_sensor.special_effect);
+  s->set_wb_mode(s, g_sensor.wb_mode);
+  s->set_gainceiling(s, (gainceiling_t)g_sensor.gainceiling);
+  s->set_agc_gain(s, g_sensor.agc_gain);
+  s->set_aec_value(s, g_sensor.ae_value);
+  s->set_whitebal(s, g_sensor.awb ? 1 : 0);
+  s->set_awb_gain(s, g_sensor.awb_gain ? 1 : 0);
+  s->set_exposure_ctrl(s, g_sensor.aec ? 1 : 0);
+  s->set_aec2(s, g_sensor.aec2 ? 1 : 0);
+  s->set_gain_ctrl(s, g_sensor.agc ? 1 : 0);
+  s->set_bpc(s, g_sensor.bpc ? 1 : 0);
+  s->set_wpc(s, g_sensor.wpc ? 1 : 0);
+  s->set_raw_gma(s, g_sensor.raw_gma ? 1 : 0);
+  s->set_lenc(s, g_sensor.lenc ? 1 : 0);
+  s->set_dcw(s, g_sensor.dcw ? 1 : 0);
+  s->set_hmirror(s, g_sensor.hmirror ? 1 : 0);
+  s->set_vflip(s, g_sensor.vflip ? 1 : 0);
+  s->set_colorbar(s, g_sensor.colorbar ? 1 : 0);
+}
+
+// Return the sensor to the user-selected JPEG mode and re-apply tuning.
+// Caller must hold g_cam_mutex.
+static void restoreJpegModeLocked() {
+  sensor_t* s = esp_camera_sensor_get();
+  if (!s) return;
+  s->set_framesize(s, CAMERA_FRAMESIZE_OPTIONS[g_resolutionIndex]);
+  s->set_pixformat(s, PIXFORMAT_JPEG);
+  s->set_quality(s, CAMERA_QUALITY_OPTIONS[g_qualityIndex]);
+  applySensorSettings(s);
+}
+
+// Set one tuning value by name. Returns false when the name is unknown so the
+// caller can answer 400 instead of silently pretending it worked.
+// framesize/quality are indices into the option arrays, matching the UI.
+static bool setSensorVar(const char* var, long val) {
+  SensorSettings& c = g_sensor;
+
+  if (!strcmp(var, "framesize")) {
+    g_resolutionIndex = (uint8_t)clampLong(val, 0, 8);
+    return true;
+  }
+  if (!strcmp(var, "quality")) {
+    g_qualityIndex = (uint8_t)clampLong(val, 0, 8);
+    return true;
+  }
+
+  if      (!strcmp(var, "brightness"))     c.brightness     = (int8_t)clampLong(val, -2, 2);
+  else if (!strcmp(var, "contrast"))       c.contrast       = (int8_t)clampLong(val, -2, 2);
+  else if (!strcmp(var, "saturation"))     c.saturation     = (int8_t)clampLong(val, -2, 2);
+  else if (!strcmp(var, "sharpness"))      c.sharpness      = (int8_t)clampLong(val, -3, 3);
+  else if (!strcmp(var, "denoise"))        c.denoise        = (int8_t)clampLong(val, 0, 8);
+  else if (!strcmp(var, "ae_level"))       c.ae_level       = (int8_t)clampLong(val, -2, 2);
+  else if (!strcmp(var, "special_effect")) c.special_effect = (uint8_t)clampLong(val, 0, 6);
+  else if (!strcmp(var, "wb_mode"))        c.wb_mode        = (uint8_t)clampLong(val, 0, 4);
+  else if (!strcmp(var, "gainceiling"))    c.gainceiling    = (uint8_t)clampLong(val, 0, 6);
+  else if (!strcmp(var, "agc_gain"))       c.agc_gain       = (uint8_t)clampLong(val, 0, 30);
+  else if (!strcmp(var, "ae_value"))       c.ae_value       = (int16_t)clampLong(val, 0, 1200);
+  else if (!strcmp(var, "awb"))            c.awb            = (val != 0);
+  else if (!strcmp(var, "awb_gain"))       c.awb_gain       = (val != 0);
+  else if (!strcmp(var, "aec"))            c.aec            = (val != 0);
+  else if (!strcmp(var, "aec2"))           c.aec2           = (val != 0);
+  else if (!strcmp(var, "agc"))            c.agc            = (val != 0);
+  else if (!strcmp(var, "bpc"))            c.bpc            = (val != 0);
+  else if (!strcmp(var, "wpc"))            c.wpc            = (val != 0);
+  else if (!strcmp(var, "raw_gma"))        c.raw_gma        = (val != 0);
+  else if (!strcmp(var, "lenc"))           c.lenc           = (val != 0);
+  else if (!strcmp(var, "dcw"))            c.dcw            = (val != 0);
+  else if (!strcmp(var, "hmirror"))        c.hmirror        = (val != 0);
+  else if (!strcmp(var, "vflip"))          c.vflip          = (val != 0);
+  else if (!strcmp(var, "colorbar"))       c.colorbar       = (val != 0);
+  else return false;
+
+  return true;
+}
+
+// =========================
+// Motion detection
+// =========================
+static bool setCameraMode(pixformat_t fmt, framesize_t fs, int quality) {
+  sensor_t* s = esp_camera_sensor_get();
+  if (!s) return false;
+
+  if (s->set_framesize(s, fs) != 0) return false;
+  if (s->set_pixformat(s, fmt) != 0) return false;
+
+  if (fmt == PIXFORMAT_JPEG) {
+    s->set_quality(s, quality);
+  }
+
+  // allow sensor settle
+  delay(10);
+  return true;
+}
+
+static bool motionCheckAndUpdate(uint32_t nowMs) {
+  // Switch to grayscale small frame. Lock the camera mutex so the stream
+  // handler / recording cannot grab a frame while the sensor is being
+  // reconfigured (which would corrupt stream frames).
+  if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) != pdTRUE) return false;
+
+  sensor_t* s = esp_camera_sensor_get();
+  if (!s) {
+    xSemaphoreGive(g_cam_mutex);
+    return false;
+  }
+
+  if (s->set_framesize(s, MOTION_FRAMESIZE) != 0) {
+    xSemaphoreGive(g_cam_mutex);
+    return false;
+  }
+  if (s->set_pixformat(s, PIXFORMAT_GRAYSCALE) != 0) {
+    xSemaphoreGive(g_cam_mutex);
+    return false;
+  }
+  // Release lock while the sensor settles (delay blocks the task)
+  xSemaphoreGive(g_cam_mutex);
+  delay(10);
+
+  // Grab a grayscale frame while holding the lock (no concurrent grab)
+  if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) != pdTRUE) return false;
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    // Restore JPEG mode and release
+    restoreJpegModeLocked();
+    xSemaphoreGive(g_cam_mutex);
+    delay(10);
+    return false;
+  }
+
+  bool motion = false;
+
+  if (fb->format == PIXFORMAT_GRAYSCALE && fb->len > 0) {
+    if (!g_prevGray) {
+      g_prevGray = (uint8_t*)ps_malloc(fb->len);
+      if (g_prevGray) {
+        memcpy(g_prevGray, fb->buf, fb->len);
+        g_prevGrayLen = fb->len;
+      }
+    } else if (g_prevGrayLen == fb->len) {
+      // Compute mean absolute difference (fast)
+      uint32_t sad = 0;
+      const uint8_t* cur = fb->buf;
+      const uint8_t* prev = g_prevGray;
+
+      // sample every 2 bytes to reduce CPU (still works)
+      for (size_t i = 0; i < fb->len; i += 2) {
+        int d = (int)cur[i] - (int)prev[i];
+        if (d < 0) d = -d;
+        sad += (uint32_t)d;
+      }
+
+      uint32_t samples = (uint32_t)(fb->len / 2);
+      uint32_t meanDiff = (samples > 0) ? (sad / samples) : 0;
+
+      if (meanDiff >= MOTION_THRESHOLD) motion = true;
+
+      // update baseline slowly (helps lighting changes)
+      // blend: prev = (prev*3 + cur)/4
+      for (size_t i = 0; i < fb->len; i += 2) {
+        g_prevGray[i] = (uint8_t)((((uint16_t)g_prevGray[i]) * 3 + cur[i]) / 4);
+      }
+    } else {
+      // length mismatch: re-init
+      free(g_prevGray);
+      g_prevGray = (uint8_t*)ps_malloc(fb->len);
+      if (g_prevGray) {
+        memcpy(g_prevGray, fb->buf, fb->len);
+        g_prevGrayLen = fb->len;
+      }
+    }
+  }
+
+  esp_camera_fb_return(fb);
+  xSemaphoreGive(g_cam_mutex);
+
+  // Restore normal JPEG mode, including the user's resolution, quality and
+  // image tuning — a pixformat change resets the sensor registers.
+  if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) == pdTRUE) {
+    restoreJpegModeLocked();
+    xSemaphoreGive(g_cam_mutex);
+    delay(10);
+  }
+
+  if (motion) {
+    g_motionActiveUntil = nowMs + POST_MOTION_MS;
+  }
+
+  return motion;
+}
+
+// =========================
+// Web UI (HTML)
+// =========================
+static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0c10">
+<title>XiaoCam</title>
+<style>
+  :root{
+    --bg:#0a0c10; --panel:#11161f; --panel2:#0c1118; --line:#1e2634;
+    --ink:#e7ecf3; --dim:#8b96a8; --amber:#f0a822; --live:#25c06a; --rec:#e5484d;
+    --r:12px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{background:var(--bg);color:var(--ink);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+    -webkit-text-size-adjust:100%}
+  .wrap{max-width:880px;margin:0 auto;padding:16px 16px 40px}
+
+  /* Header: wordmark plus one state pill. */
+  .top{display:flex;align-items:center;gap:10px;padding:4px 0 14px}
+  .mark{width:22px;height:22px;border-radius:50%;border:2px solid var(--amber);position:relative;flex:0 0 auto}
+  .mark::after{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--amber)}
+  .top h1{font-size:17px;letter-spacing:.04em;margin:0;font-weight:600}
+  .top .spacer{flex:1}
+  .state{display:inline-flex;align-items:center;gap:7px;font-size:12px;letter-spacing:.08em;
+    text-transform:uppercase;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:5px 11px}
+  .state i{width:8px;height:8px;border-radius:50%;background:var(--dim);display:block}
+  .state.live{color:var(--live);border-color:rgba(37,192,106,.4)}
+  .state.live i{background:var(--live);box-shadow:0 0 0 3px rgba(37,192,106,.18)}
+  .state.rec{color:var(--rec);border-color:rgba(229,72,77,.45)}
+  .state.rec i{background:var(--rec);animation:blink 1.4s steps(2,end) infinite}
+  @keyframes blink{50%{opacity:.25}}
+
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin:0 0 14px}
+  .panel h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin:0 0 10px;font-weight:600}
+
+  /* Live view with viewfinder corners. */
+  .view{position:relative;background:#000;border-radius:var(--r);overflow:hidden;border:1px solid var(--line)}
+  #stream{display:block;width:100%;aspect-ratio:4/3;max-height:56vh;object-fit:contain;background:#000}
+  .corners::before,.corners::after{content:"";position:absolute;width:18px;height:18px;
+    border:2px solid rgba(240,168,34,.75);pointer-events:none}
+  .corners::before{top:8px;left:8px;border-right:0;border-bottom:0}
+  .corners::after{bottom:8px;right:8px;border-left:0;border-top:0}
+  #st{position:absolute;left:8px;bottom:8px;right:8px;font:11px/1.4 ui-monospace,Menlo,monospace;
+    background:rgba(0,0,0,.62);color:#dfe6ef;padding:4px 7px;border-radius:6px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+  .notice{display:none;margin-top:10px;border:1px solid rgba(240,168,34,.35);
+    background:rgba(240,168,34,.08);color:#f4c877;border-radius:10px;padding:9px 11px;font-size:13px}
+  .notice.on{display:block}
+
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);
+    border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-top:10px}
+  .stats div{background:var(--panel2);padding:8px 10px}
+  .stats b{display:block;font-size:15px;font-weight:600}
+  .stats span{font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+  .netline{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:10px;
+    padding-top:10px;border-top:1px solid var(--line);font-size:13px;color:var(--dim)}
+  .netline a{margin-left:auto;color:var(--amber);text-decoration:none}
+  .netline a:hover{text-decoration:underline}
+
+  .bar{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:8px;margin-top:12px}
+  button{min-height:44px;background:#182231;color:var(--ink);border:1px solid var(--line);
+    border-radius:10px;font:inherit;font-size:14px;font-weight:500;cursor:pointer;padding:0 12px;
+    transition:background .12s ease,border-color .12s ease}
+  button:hover{background:#1f2b3d;border-color:#2c3a4f}
+  button:active{transform:translateY(1px)}
+  button:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+  button.primary{background:var(--amber);border-color:var(--amber);color:#1a1204;font-weight:600}
+  button.primary:hover{background:#ffb733}
+  button.ghost{background:transparent}
+
+  label{display:block;font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);margin:0 0 5px}
+  select{width:100%;min-height:40px;background:var(--panel2);color:var(--ink);
+    border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit;font-size:14px}
+  select:focus-visible,input:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+  .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+  .checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:14px}
+  .checks label{display:flex;align-items:center;gap:9px;margin:0;text-transform:none;letter-spacing:0;
+    font-size:14px;color:var(--ink);min-height:36px;cursor:pointer}
+  .checks input{width:18px;height:18px;accent-color:var(--amber);flex:0 0 auto}
+
+  .slider{margin-top:12px}
+  .slider .head{display:flex;justify-content:space-between;align-items:baseline}
+  .slider .head label{margin:0}
+  .slider .head output{font:12px ui-monospace,Menlo,monospace;color:var(--amber)}
+  input[type=range]{width:100%;margin:6px 0 0;accent-color:var(--amber)}
+
+  #msg{min-height:22px;font-size:14px;margin:12px 2px 0}
+  #msg.ok{color:#59d68f}
+  #msg.err{color:#ff9a9d}
+
+  .links{display:flex;flex-wrap:wrap;gap:18px;font-size:13px;color:var(--dim);margin:18px 2px 0}
+  .links a{color:var(--amber);text-decoration:none}
+  .links a:hover{text-decoration:underline}
+
+  @media(max-width:420px){
+    .stats{grid-template-columns:repeat(2,1fr)}
+    .bar{grid-template-columns:1fr 1fr}
+    .bar button.primary{grid-column:1 / -1}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <span class="mark" aria-hidden="true"></span>
+    <h1>XiaoCam</h1>
+    <span class="spacer"></span>
+    <span class="state" id="livepill" title="Current camera state"><i></i><span id="livelbl">Connecting</span></span>
+  </header>
+
+  <section class="panel">
+    <div class="view corners">
+      <img id="stream" src="/stream" alt="Live camera view">
+      <div id="st">Connecting…</div>
+    </div>
+    <div class="notice" id="sdbanner">No microSD card found. Live view and settings still work. Insert a FAT32 card and reboot to record clips.</div>
+    <div class="stats">
+      <div><b id="st_rec">--</b><span>Recording</span></div>
+      <div><b id="st_motion">--</b><span>Motion</span></div>
+      <div><b id="st_frames">--</b><span>Frames</span></div>
+      <div><b id="st_sd">--</b><span>SD Card</span></div>
+    </div>
+    <div class="netline">
+      <span id="netmode" title="Network mode">--</span>
+      <span id="netaddr" title="Address of this camera">--</span>
+      <a href="/setup" title="Change the Wi-Fi network">Change Wi-Fi</a>
+    </div>
+    <div class="bar">
+      <button class="primary" id="btnRec" onclick="toggleRecording()" title="Start or stop writing frames to the SD card">Record</button>
+      <button onclick="protectClip()" title="Keep the current clip safe from overwrite">Protect clip</button>
+      <button onclick="toggleMotion()" title="Turn motion-triggered recording on or off">Motion</button>
+      <button onclick="openClips()" title="Open the list of saved clips">Clips</button>
+      <button onclick="captureStill(false)" title="Save one frame as a JPEG on this device">Snapshot</button>
+      <button class="ghost" onclick="downloadCurrent()" title="Download the current clip as a .tar file">Download clip</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Camera</h2>
+    <div class="fields" id="appSettings"></div>
+    <div class="checks" id="appToggles"></div>
+    <div class="bar">
+      <button class="primary" onclick="saveAppSettings()" title="Apply these settings and keep them after a reboot">Save settings</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Image tuning</h2>
+    <div id="tuneSliders"></div>
+    <div class="checks" id="tuneToggles"></div>
+    <div class="bar">
+      <button onclick="resetTuning()" title="Set every image control back to its default">Reset tuning</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Still capture</h2>
+    <div class="bar">
+      <button class="primary" onclick="captureStill(false)" title="Download one JPEG frame to this device">Save still</button>
+      <button onclick="captureStill(true)" title="Capture one frame, keep a copy on the SD card, and download it">Save still and keep on SD</button>
+    </div>
+    <p class="links">Apps can use <a href="/capture" title="One JPEG frame per request">/capture</a> for a single frame and <a href="/sensor" title="Every current setting as JSON">/sensor</a> for all settings.</p>
+  </section>
+
+  <div id="msg" role="status" aria-live="polite"></div>
+
+  <nav class="links">
+    <a href="/setup" title="Change the Wi-Fi network and the device login">Setup</a>
+    <a href="/clips" title="Browse clips stored on the SD card">Clips</a>
+    <a href="/status" title="Raw status as JSON">Status JSON</a>
+    <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
+  </nav>
+</div>
+
+<script>
+(function(){
+  "use strict";
+
+  // The camera answers 401 until the user signs in, so every call carries the
+  // browser's cached Basic credentials.
+  async function api(path, opts){
+    const r = await fetch(path, Object.assign({credentials:"same-origin"}, opts || {}));
+    if (!r.ok) {
+      throw new Error(r.status === 401 ? "Login required. Reload the page." : "HTTP " + r.status);
+    }
+    return r;
+  }
+
+  function $(id){ return document.getElementById(id); }
+  function say(text, cls){ const m = $("msg"); m.className = cls || ""; m.textContent = text; }
+  function setPill(kind, label){
+    $("livepill").className = "state " + kind;
+    $("livelbl").textContent = label;
+  }
+
+  let current = {};
+
+  async function refreshStatus(){
+    try{
+      const j = await (await api("/status")).json();
+      setPill(j.recording ? "rec" : "live", j.recording ? "Recording" : "Live");
+      $("st_rec").textContent = j.recording ? "REC" : "STBY";
+      $("st_motion").textContent = j.motionEnabled ? "ON" : "OFF";
+      $("st_frames").textContent = String(j.frames);
+      $("st_sd").textContent = j.sdAvailable ? "OK" : "NONE";
+      $("btnRec").textContent = j.recording ? "Stop recording" : "Record";
+      $("sdbanner").className = "notice" + (j.sdAvailable ? "" : " on");
+      $("st").textContent = "CLIP " + j.clipDir + (j.protected ? " LOCKED" : "") +
+        "  FRAMES " + j.frames + "  THRESHOLD " + j.motionThreshold;
+      $("netmode").textContent = j.apMode ? "Access point" : "Wi-Fi";
+      $("netaddr").textContent = (j.hostname || "xiaocam.local") + " · " +
+        (j.apMode ? "192.168.4.1" : j.ip) + (j.apMode ? "" : " · " + j.rssi + " dBm");
+    }catch(e){
+      setPill("off", "Offline");
+      $("st").textContent = "Camera not reachable. Check the connection, then reload.";
+    }
+  }
+
+  async function toggleRecording(){
+    try{ await api("/control?action=toggle"); await refreshStatus(); say("Recording changed.", "ok"); }
+    catch(e){ say(e.message, "err"); }
+  }
+
+  async function protectClip(){
+    if (!confirm("Keep the current clip safe from overwrite?")) return;
+    try{ await api("/control?action=protect"); await refreshStatus(); say("Clip protected.", "ok"); }
+    catch(e){ say(e.message, "err"); }
+  }
+
+  async function toggleMotion(){
+    try{ await api("/control?action=motion_toggle"); await refreshStatus(); say("Motion detection changed.", "ok"); }
+    catch(e){ say(e.message, "err"); }
+  }
+
+  function openClips(){ window.open("/clips", "_blank"); }
+
+  async function downloadCurrent(){
+    say("Preparing download…");
+    try{
+      const r = await api("/download?clip=current");
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = "clip.tar";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
+      say("Download started.", "ok");
+    }catch(e){ say("Download failed. " + e.message, "err"); }
+  }
+
+  // Option lists mirror the firmware arrays. Values are indices, except the
+  // frame interval which is sent as milliseconds.
+  const RES_OPTS = ["UXGA 2048x1536","SXGA 1600x1200","HD 1280x720","XGA 1024x720",
+                    "SVGA 800x600","VGA 640x480","HQVGA 400x300","QVGA 320x240","QQVGA 160x120"];
+  const QUAL_OPTS = ["10 (best)","11","12","15","18","25","35","50","63 (smallest)"];
+  const THRESH_OPTS = ["5 (most sensitive)","10","15","18","20","25","30","35","40 (least sensitive)"];
+  const INTERVAL_OPTS = [10,20,50,100,200,500,1000,2000,5000];
+
+  const APP_SELECTS = [
+    {k:"resolutionIndex",   label:"Resolution",       opts:RES_OPTS,
+     hint:"Frame size. Larger frames look better and use more SD space."},
+    {k:"qualityIndex",      label:"JPEG quality",     opts:QUAL_OPTS,
+     hint:"Lower numbers look better and use more SD space."},
+    {k:"motionThreshIndex", label:"Motion threshold", opts:THRESH_OPTS,
+     hint:"How much the picture must change before motion counts."},
+    {k:"frameIntervalMs",   label:"Frame interval",   opts:INTERVAL_OPTS.map(function(v){return v+" ms";}),
+     vals:INTERVAL_OPTS, hint:"Time between frames written to the SD card."},
+    {k:"clipSeconds",       label:"Clip length",       opts:["30 s","60 s","2 min","5 min"],
+     vals:[30,60,120,300], hint:"How long each clip folder runs before the camera starts a new one."}
+  ];
+  const APP_TOGGLES = [
+    {k:"motionEnabled", label:"Motion detection", hint:"Record only while something moves."},
+    {k:"bleEnabled",    label:"Bluetooth radio",  hint:"Turn BLE advertising on or off. Applies after a reboot."},
+    {k:"snapshotSave",  label:"Save stills to SD", hint:"Keep a copy of every still on the SD card."}
+  ];
+
+  // name, label, min, max, step, hint
+  const TUNE_SLIDERS = [
+    ["brightness","Brightness",-2,2,1,"Lighten or darken the picture."],
+    ["contrast","Contrast",-2,2,1,"Separate light and dark areas more or less."],
+    ["saturation","Saturation",-2,2,1,"Colour strength."],
+    ["sharpness","Sharpness",-3,3,1,"Edge detail."],
+    ["denoise","Denoise",0,8,1,"Smooth sensor noise. Higher is smoother."],
+    ["ae_level","Exposure level",-2,2,1,"Bias the auto exposure brighter or darker."],
+    ["gainceiling","Gain ceiling",0,6,1,"Upper limit for sensor gain."],
+    ["agc_gain","Manual gain",0,30,1,"Fixed gain. Use with auto gain off."],
+    ["ae_value","Manual exposure",0,1200,1,"Fixed exposure. Use with auto exposure off."],
+    ["special_effect","Special effect",0,6,1,"Sensor colour effect."],
+    ["wb_mode","White balance mode",0,4,1,"Fixed white balance preset."]
+  ];
+  const TUNE_TOGGLES = [
+    ["awb","Auto white balance","Let the sensor choose white balance."],
+    ["awb_gain","AWB gain","Apply the auto white balance gain."],
+    ["aec","Auto exposure","Let the sensor choose exposure."],
+    ["aec2","DSP auto exposure","Second auto exposure stage."],
+    ["agc","Auto gain","Let the sensor choose gain."],
+    ["bpc","Black pixel correction","Fix black pixel defects."],
+    ["wpc","White pixel correction","Fix white pixel defects."],
+    ["raw_gma","Raw gamma","Apply gamma to raw pixels."],
+    ["lenc","Lens correction","Correct lens shading."],
+    ["dcw","Downsize enable","Let the sensor downsize frames."],
+    ["hmirror","Mirror horizontally","Flip the picture left to right."],
+    ["vflip","Flip vertically","Flip the picture upside down."],
+    ["colorbar","Colour bar","Show the test pattern instead of the camera."]
+  ];
+
+  const TUNE_DEFAULTS = {brightness:0,contrast:0,saturation:0,sharpness:0,denoise:0,
+    ae_level:0,gainceiling:0,agc_gain:0,ae_value:204,special_effect:0,wb_mode:0,
+    awb:1,awb_gain:1,aec:1,aec2:0,agc:1,bpc:0,wpc:1,raw_gma:1,lenc:1,dcw:1,
+    hmirror:0,vflip:0,colorbar:0};
+
+  function buildSelects(){
+    $("appSettings").innerHTML = APP_SELECTS.map(function(s){
+      return '<div><label for="app_' + s.k + '">' + s.label + '</label>' +
+        '<select id="app_' + s.k + '" title="' + s.hint + '">' +
+        s.opts.map(function(o,i){
+          return '<option value="' + (s.vals ? s.vals[i] : i) + '">' + o + '</option>';
+        }).join('') + '</select></div>';
+    }).join('');
+
+    $("appToggles").innerHTML = APP_TOGGLES.map(function(t){
+      return '<label title="' + t.hint + '"><input type="checkbox" id="app_' + t.k + '"> ' + t.label + '</label>';
+    }).join('');
+
+    $("tuneSliders").innerHTML = TUNE_SLIDERS.map(function(t){
+      return '<div class="slider" title="' + t[5] + '">' +
+        '<div class="head"><label for="tune_' + t[0] + '">' + t[1] + '</label>' +
+        '<output id="val_' + t[0] + '"></output></div>' +
+        '<input type="range" id="tune_' + t[0] + '" min="' + t[2] + '" max="' + t[3] +
+        '" step="' + t[4] + '" oninput="document.getElementById(\'val_' + t[0] +
+        '\').value=this.value" onchange="setVar(\'' + t[0] + '\',this.value)"></div>';
+    }).join('');
+
+    $("tuneToggles").innerHTML = TUNE_TOGGLES.map(function(t){
+      return '<label title="' + t[2] + '"><input type="checkbox" id="tune_' + t[0] +
+        '" onchange="setVar(\'' + t[0] + '\',this.checked?1:0)"> ' + t[1] + '</label>';
+    }).join('');
+  }
+
+  function applyToForm(){
+    APP_SELECTS.forEach(function(s){
+      const el = $("app_" + s.k);
+      if (el && current[s.k] !== undefined) el.value = String(current[s.k]);
+    });
+    APP_TOGGLES.forEach(function(t){
+      const el = $("app_" + t.k);
+      if (el) el.checked = !!current[t.k];
+    });
+    TUNE_SLIDERS.forEach(function(t){
+      const el = $("tune_" + t[0]);
+      if (el && current[t[0]] !== undefined){
+        el.value = current[t[0]];
+        $("val_" + t[0]).value = current[t[0]];
+      }
+    });
+    TUNE_TOGGLES.forEach(function(t){
+      const el = $("tune_" + t[0]);
+      if (el) el.checked = !!current[t[0]];
+    });
+  }
+
+  async function loadSettings(){
+    try{
+      current = await (await api("/sensor")).json();
+      applyToForm();
+    }catch(e){
+      say("Could not read the settings. " + e.message, "err");
+    }
+  }
+
+  async function setVar(k, v){
+    try{
+      await api("/control?var=" + encodeURIComponent(k) + "&val=" + encodeURIComponent(v));
+      current[k] = Number(v);
+      say(k.replace(/_/g, " ") + " set to " + v + ".", "ok");
+    }catch(e){
+      say("Could not set " + k.replace(/_/g, " ") + ". " + e.message, "err");
+      await loadSettings();
+    }
+  }
+
+  async function resetTuning(){
+    say("Resetting tuning…");
+    const keys = Object.keys(TUNE_DEFAULTS);
+    for (let i = 0; i < keys.length; i++) await setVar(keys[i], TUNE_DEFAULTS[keys[i]]);
+    await loadSettings();
+    say("Image tuning is back to defaults.", "ok");
+  }
+
+  async function saveAppSettings(){
+    const parts = APP_SELECTS.map(function(s){
+      return s.k + "=" + encodeURIComponent($("app_" + s.k).value);
+    }).concat(APP_TOGGLES.map(function(t){
+      return t.k + "=" + ($("app_" + t.k).checked ? 1 : 0);
+    }));
+    say("Saving…");
+    try{
+      await api("/settings?" + parts.join("&"), {method:"POST"});
+      await loadSettings();
+      await refreshStatus();
+      say("Settings saved. They stay after a reboot.", "ok");
+    }catch(e){
+      say("Save failed. " + e.message, "err");
+    }
+  }
+
+  async function captureStill(saveToSd){
+    say("Capturing…");
+    try{
+      const r = await api("/capture?save=" + (saveToSd ? 1 : 0));
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = "xiaocam_" + Date.now() + ".jpg";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
+      say("Still saved (" + Math.round(blob.size / 1024) + " KB).", "ok");
+    }catch(e){
+      say("Capture failed. " + e.message, "err");
+    }
+  }
+
+  // Expose the handlers the inline attributes call.
+  window.toggleRecording = toggleRecording;
+  window.protectClip = protectClip;
+  window.toggleMotion = toggleMotion;
+  window.openClips = openClips;
+  window.downloadCurrent = downloadCurrent;
+  window.saveAppSettings = saveAppSettings;
+  window.resetTuning = resetTuning;
+  window.captureStill = captureStill;
+  window.setVar = setVar;
+
+  buildSelects();
+  loadSettings();
+  refreshStatus();
+  setInterval(refreshStatus, 2000);
+})();
+</script>
+</body>
+</html>)rawliteral";
+
+// =========================
+// HTTP handlers
+// =========================
+static void saveAppSettingsToNVS();  // defined below; used by control_handler
+
+static esp_err_t index_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  httpd_resp_set_type(req, "text/html");
+  return httpd_resp_send(req, INDEX_HTML, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t status_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  char json[400];
+  bool prot = isClipProtected(g_currentClipDir);
+
+  snprintf(json, sizeof(json),
+           "{\"recording\":%s,\"motionEnabled\":%s,\"motionUntil\":%lu,"
+           "\"clipIndex\":%u,\"clipDir\":\"%s\",\"protected\":%s,\"frames\":%lu,\"maxClips\":%u,\"motionThreshold\":%lu,\"sdAvailable\":%s,"
+           "\"hostname\":\"xiaocam.local\",\"apMode\":%s,\"rssi\":%d,\"ip\":\"%s\"}",
+           g_recordingEnabled ? "true" : "false",
+           g_motionEnabled ? "true" : "false",
+           (unsigned long)g_motionActiveUntil,
+           (unsigned)g_currentClipIndex,
+           g_currentClipDir,
+           prot ? "true" : "false",
+           (unsigned long)g_frameCounter,
+           (unsigned)MAX_CLIPS,
+           (unsigned long)MOTION_THRESHOLD,
+           g_sdAvailable ? "true" : "false",
+           g_apMode ? "true" : "false",
+           g_apMode ? 0 : WiFi.RSSI(),
+           g_apMode ? WiFi.softAPIP().toString().c_str() : WiFi.localIP().toString().c_str());
+
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t control_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  char buf[128] = {0};
+  size_t len = httpd_req_get_url_query_len(req) + 1;
+
+  if (len > 1 && len < sizeof(buf)) {
+    httpd_req_get_url_query_str(req, buf, len);
+
+    // CameraWebServer-style single-value setter: /control?var=<name>&val=<n>
+    // Covers every image control plus framesize/quality indices.
+    char var[32] = {0};
+    char val[16] = {0};
+    if (httpd_query_key_value(buf, "var", var, sizeof(var)) == ESP_OK &&
+        httpd_query_key_value(buf, "val", val, sizeof(val)) == ESP_OK) {
+      if (!setSensorVar(var, atol(val))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "unknown var");
+        return ESP_FAIL;
+      }
+      if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) == pdTRUE) {
+        restoreJpegModeLocked();
+        xSemaphoreGive(g_cam_mutex);
+      }
+      saveAppSettingsToNVS();
+      httpd_resp_set_type(req, "text/plain");
+      return httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+    }
+
+    char action[32] = {0};
+    if (httpd_query_key_value(buf, "action", action, sizeof(action)) == ESP_OK) {
+      if (strcmp(action, "toggle") == 0) {
+        g_recordingEnabled = !g_recordingEnabled;
+        Serial.printf("Recording toggled: %s\n", g_recordingEnabled ? "ON" : "OFF");
+      } else if (strcmp(action, "protect") == 0) {
+        if (g_sdAvailable && g_currentClipDir[0]) {
+          String p = String(g_currentClipDir) + "/PROTECT";
+          if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+            File f = SD.open(p.c_str(), FILE_WRITE);
+            if (f) f.close();
+            xSemaphoreGive(g_sd_mutex);
+          }
+          // Don't crash if protect fails; it's non-critical
+          Serial.printf("Protected clip: %s\n", g_currentClipDir);
+        } else {
+          Serial.println("Protect ignored: no SD card");
+        }
+      } else if (strcmp(action, "motion_toggle") == 0) {
+        g_motionEnabled = !g_motionEnabled;
+        Serial.printf("Motion toggled: %s\n", g_motionEnabled ? "ON" : "OFF");
+      } else if (strcmp(action, "motion_threshold") == 0) {
+        char v[16] = {0};
+        if (httpd_query_key_value(buf, "value", v, sizeof(v)) == ESP_OK) {
+          uint32_t nv = (uint32_t)atoi(v);
+          if (nv < 1) nv = 1;
+          if (nv > 80) nv = 80;
+          MOTION_THRESHOLD = nv;
+          Serial.printf("Motion threshold set: %lu\n", (unsigned long)MOTION_THRESHOLD);
+        }
+      }
+    }
+  }
+
+  httpd_resp_set_type(req, "text/plain");
+  return httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t file_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  if (!g_sdAvailable) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No SD card");
+    return ESP_FAIL;
+  }
+  // /file?path=/rec_000/frame_000001.jpg
+  char query[160] = {0};
+  size_t qlen = httpd_req_get_url_query_len(req) + 1;
+  if (qlen < 2 || qlen >= sizeof(query)) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing query");
+    return ESP_FAIL;
+  }
+
+  httpd_req_get_url_query_str(req, query, qlen);
+
+  char path[140] = {0};
+  if (httpd_query_key_value(query, "path", path, sizeof(path)) != ESP_OK) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing path");
+    return ESP_FAIL;
+  }
+
+  // Only ever serve files inside a clip directory (blocks "../" traversal).
+  if (strncmp(path, "/rec_", 5) != 0 || strstr(path, "..") != NULL) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid path");
+    return ESP_FAIL;
+  }
+
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Busy");
+    return ESP_FAIL;
+  }
+  bool exists = SD.exists(path);
+  File f;
+  if (exists) f = SD.open(path, FILE_READ);
+  xSemaphoreGive(g_sd_mutex);
+
+  if (!exists) {
+    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not found");
+    return ESP_FAIL;
+  }
+
+  if (!f) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Open failed");
+    return ESP_FAIL;
+  }
+
+  httpd_resp_set_type(req, "image/jpeg");
+
+  uint8_t buf[1024];
+  while (true) {
+    int n = 0;
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) break;
+    n = f.read(buf, sizeof(buf));
+    xSemaphoreGive(g_sd_mutex);
+    if (n <= 0) break;
+    if (httpd_resp_send_chunk(req, (const char*)buf, n) != ESP_OK) {
+      if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { f.close(); xSemaphoreGive(g_sd_mutex); }
+      httpd_resp_sendstr_chunk(req, NULL);
+      return ESP_FAIL;
+    }
+  }
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { f.close(); xSemaphoreGive(g_sd_mutex); }
+  httpd_resp_send_chunk(req, NULL, 0);
+  return ESP_OK;
+}
+
+static esp_err_t download_handler(httpd_req_t* req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  // /download?clip=current OR /download?clip=/rec_000
+  if (!g_sdAvailable) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No SD card");
+    return ESP_FAIL;
+  }
+  char query[96] = {0};
+  size_t qlen = httpd_req_get_url_query_len(req) + 1;
+
+  String clipDir;
+
+  if (qlen > 1 && qlen < sizeof(query)) {
+    httpd_req_get_url_query_str(req, query, qlen);
+    char clip[40] = {0};
+    if (httpd_query_key_value(query, "clip", clip, sizeof(clip)) == ESP_OK) {
+      if (strcmp(clip, "current") == 0) {
+        clipDir = String(g_currentClipDir);
+      } else {
+        clipDir = String(clip);
+      }
+    }
+  }
+
+  if (clipDir.length() == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing clip");
+    return ESP_FAIL;
+  }
+
+  if (!clipDir.startsWith("/rec_")) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid clip");
+    return ESP_FAIL;
+  }
+
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Busy");
+    return ESP_FAIL;
+  }
+  bool clipExists = SD.exists(clipDir.c_str());
+  xSemaphoreGive(g_sd_mutex);
+
+  if (!clipExists) {
+    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Clip not found");
+    return ESP_FAIL;
+  }
+
+  // Content disposition for download
+  String fname = clipDir.substring(1) + ".tar"; // "rec_000.tar"
+  String disp = "attachment; filename=\"" + fname + "\"";
+
+  httpd_resp_set_type(req, "application/x-tar");
+  httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+
+  bool dirOpened = false;
+  File dir;
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+    dir = SD.open(clipDir.c_str());
+    dirOpened = (bool)dir && dir.isDirectory();
+    if (!dirOpened && dir) dir.close();
+    xSemaphoreGive(g_sd_mutex);
+  }
+  if (!dirOpened) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Open dir failed");
+    return ESP_FAIL;
+  }
+
+  // Stream all files in the clip directory into tar
+  while (true) {
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) break;
+    File e = dir.openNextFile();
+    const bool haveEntry = (bool)e;
+    const bool isDir = haveEntry ? e.isDirectory() : false;
+    String nm = haveEntry ? e.name() : String();
+    if (haveEntry) e.close();
+    if (!haveEntry) { xSemaphoreGive(g_sd_mutex); break; }
+    xSemaphoreGive(g_sd_mutex);
+    if (isDir) continue;
+
+    // create tar path like "rec_000/frame_000001.jpg"
+    String tarName = clipDir.substring(1) + "/" + nm;
+    String sdPath  = clipDir + "/" + nm;
+
+    if (!tarSendFile(req, tarName.c_str(), sdPath.c_str())) {
+      if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { dir.close(); xSemaphoreGive(g_sd_mutex); }
+      httpd_resp_sendstr_chunk(req, NULL);
+      return ESP_FAIL;
+    }
+  }
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { dir.close(); xSemaphoreGive(g_sd_mutex); }
+
+  // Two 512-byte zero blocks = end of tar
+  char z[512];
+  memset(z, 0, sizeof(z));
+  if (httpd_resp_send_chunk(req, z, 512) != ESP_OK) return ESP_FAIL;
+  if (httpd_resp_send_chunk(req, z, 512) != ESP_OK) return ESP_FAIL;
+
+  httpd_resp_send_chunk(req, NULL, 0);
+  return ESP_OK;
+}
+
+// GET /clips -> browse the clip folders on the SD card.
+// Uses the same dark panel + amber look as the main page so the two screens
+// read as one product.
+static esp_err_t clips_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  String html;
+  html.reserve(9000);
+  html += "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>";
+  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+  html += "<meta name='theme-color' content='#0a0c10'><title>XiaoCam clips</title>";
+  html += "<style>:root{--bg:#0a0c10;--panel:#11161f;--panel2:#0c1118;--line:#1e2634;"
+          "--ink:#e7ecf3;--dim:#8b96a8;--amber:#f0a822}"
+          "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);"
+          "font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif}"
+          ".wrap{max-width:880px;margin:0 auto;padding:16px 16px 40px}"
+          ".top{display:flex;align-items:center;gap:12px;padding:4px 0 14px}"
+          ".mark{width:22px;height:22px;border-radius:50%;border:2px solid var(--amber);position:relative}"
+          ".mark::after{content:'';position:absolute;inset:5px;border-radius:50%;background:var(--amber)}"
+          "h1{font-size:17px;margin:0;font-weight:600}"
+          ".top a{margin-left:auto;font-size:13px;color:var(--amber);text-decoration:none}"
+          ".panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 0 14px}"
+          ".clip h2{font-size:15px;margin:0 0 3px;font-weight:600}"
+          ".meta{font-size:12px;color:var(--dim);margin:0 0 10px}"
+          ".badge{display:inline-block;font-size:10px;letter-spacing:.08em;text-transform:uppercase;"
+          "color:#f4c877;border:1px solid rgba(240,168,34,.4);border-radius:999px;padding:1px 8px;margin-left:8px}"
+          ".shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:6px;margin-top:12px}"
+          ".shots a{display:block;aspect-ratio:4/3;background:var(--panel2);border:1px solid var(--line);"
+          "border-radius:8px;overflow:hidden}"
+          ".shots img{width:100%;height:100%;object-fit:cover;display:block}"
+          "a.btn{display:inline-block;min-height:40px;line-height:40px;padding:0 14px;border-radius:10px;"
+          "background:var(--amber);color:#1a1204;font-weight:600;text-decoration:none;font-size:14px}"
+          "a.btn:hover{background:#ffb733}"
+          ".empty{color:var(--dim);font-size:14px;margin:0}"
+          ".links{display:flex;flex-wrap:wrap;gap:18px;font-size:13px;color:var(--dim);margin-top:8px}"
+          ".links a{color:var(--amber);text-decoration:none}"
+          "</style></head><body><div class='wrap'>";
+  html += "<header class='top'><span class='mark'></span><h1>Saved clips</h1>";
+  html += "<a href='/' title='Back to the camera'>&larr; Camera</a></header>";
+
+  // No card: say so plainly instead of showing an empty list.
+  if (!g_sdAvailable) {
+    html += "<section class='panel'><p class='empty'><b>No microSD card found.</b><br>";
+    html += "Insert a card formatted as FAT32 (8-32 GB works best) and reboot the camera. ";
+    html += "Live view and settings still work without a card.</p></section>";
+    html += "<nav class='links'><a href='/'>Camera</a><a href='/setup'>Setup</a></nav>";
+    html += "</div></body></html>";
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, html.c_str(), html.length());
+  }
+
+  // Report how much room is left, so the owner knows when to clear clips.
+  {
+    uint64_t sdTotal = 0, sdUsed = 0;
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+      sdTotal = SD.totalBytes();
+      sdUsed  = SD.usedBytes();
+      xSemaphoreGive(g_sd_mutex);
+    }
+    char stor[96];
+    snprintf(stor, sizeof(stor), "SD card: %llu MB free of %llu MB",
+             (unsigned long long)((sdTotal - sdUsed) / (1024ULL * 1024ULL)),
+             (unsigned long long)(sdTotal / (1024ULL * 1024ULL)));
+    html += "<section class='panel'><p class='meta' style='margin:0'>";
+    html += stor;
+    html += "</p></section>";
+  }
+
+  bool anyClip = false;
+
+  for (uint8_t i = 0; i < MAX_CLIPS; i++) {
+    char dirName[16];
+    makeClipDirName(i, dirName, sizeof(dirName));
+
+    bool exists = false;
+    bool prot = false;
+    File dir;
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+      exists = SD.exists(dirName);
+      prot = isClipProtectedUnlocked(dirName);
+      if (exists) dir = SD.open(dirName);
+      xSemaphoreGive(g_sd_mutex);
+    }
+    if (!exists) continue;
+    anyClip = true;
+
+    // Count the frames first so the header can say how big the clip is.
+    int frameCount = 0;
+    if (dir && dir.isDirectory()) {
+      if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+        File e;
+        while ((e = dir.openNextFile())) {
+          bool isDir = e.isDirectory();
+          String nm = e.name();
+          e.close();
+          if (!isDir && nm.endsWith(".jpg")) frameCount++;
+        }
+        dir.rewindDirectory();
+        xSemaphoreGive(g_sd_mutex);
+      }
+    }
+
+    html += "<section class='panel clip'>";
+    html += "<h2>" + String(dirName) + (prot ? "<span class='badge'>Protected</span>" : "") + "</h2>";
+    html += "<p class='meta'>" + String(frameCount) + (frameCount == 1 ? " frame" : " frames") + "</p>";
+    html += "<a class='btn' href='/download?clip=" + String(dirName) +
+            "' title='Download this clip as a .tar archive'>Download clip</a>";
+
+    // Thumbnails for the first few frames; each links to the full JPEG.
+    if (frameCount > 0) {
+      html += "<div class='shots'>";
+      int shown = 0;
+      if (dir && dir.isDirectory()) {
+        if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+          File e;
+          while (shown < 6 && (e = dir.openNextFile())) {
+            bool isDir = e.isDirectory();
+            String nm = e.name();
+            e.close();
+            if (isDir || !nm.endsWith(".jpg")) continue;
+            String full = String(dirName) + "/" + nm;
+            html += "<a href='/file?path=" + full + "' target='_blank' title='Open " + nm + "'>";
+            html += "<img src='/file?path=" + full + "' alt='" + nm + "' loading='lazy'></a>";
+            shown++;
+          }
+          dir.rewindDirectory();
+          xSemaphoreGive(g_sd_mutex);
+        }
+      }
+      html += "</div>";
+    }
+
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+      if (dir) dir.close();
+      xSemaphoreGive(g_sd_mutex);
+    }
+    html += "</section>";
+  }
+
+  if (!anyClip) {
+    html += "<section class='panel'><p class='empty'><b>No clips yet.</b><br>";
+    html += "Recording writes a new clip folder when motion is detected. Press Record on the camera page to try it now.</p></section>";
+  }
+
+  html += "<nav class='links'><a href='/'>Camera</a><a href='/setup'>Setup</a>";
+  html += "<a href='https://buymeacoffee.com/einnovoeg' target='_blank' rel='noopener noreferrer'>Buy me a coffee</a></nav>";
+  html += "</div></body></html>";
+
+  httpd_resp_set_type(req, "text/html");
+  return httpd_resp_send(req, html.c_str(), html.length());
+}
+
+static esp_err_t stream_handler(httpd_req_t *req) {
+  static const char* _STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=frame";
+  static const char* _STREAM_BOUNDARY = "\r\n--frame\r\n";
+  static const char* _STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+
+  httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
+
+  char partBuf[64];
+
+  while (true) {
+    // Hold the camera mutex only for the grab itself: sending over the socket
+    // can take many ticks and must not starve recording or motion detection.
+    camera_fb_t* fb = NULL;
+    if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) == pdTRUE) {
+      fb = esp_camera_fb_get();
+      xSemaphoreGive(g_cam_mutex);
+    }
+
+    if (!fb) {
+      // Capture failed; back off instead of killing the stream.
+      vTaskDelay(10);
+      continue;
+    }
+
+    size_t hlen = (size_t)snprintf(partBuf, sizeof(partBuf), _STREAM_PART, (unsigned)fb->len);
+
+    bool ok = (httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY)) == ESP_OK) &&
+              (httpd_resp_send_chunk(req, partBuf, hlen) == ESP_OK) &&
+              (httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len) == ESP_OK);
+
+    esp_camera_fb_return(fb);
+
+    // Client disconnected: stop here instead of looping forever on a dead
+    // socket and burning CPU / leaking the connection.
+    if (!ok) break;
+
+    vTaskDelay(1);
+  }
+
+  return ESP_OK;
+}
+
+// =========================
+// Wi-Fi provisioning page (/setup, /scan, /connect)
+// =========================
+static void urlDecode(char* dst, size_t dstLen, const char* src) {
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  size_t o = 0;
+  for (size_t i = 0; src[i] && o + 1 < dstLen; ++i) {
+    if (src[i] == '+') {
+      dst[o++] = ' ';
+    } else if (src[i] == '%' && hex(src[i + 1]) >= 0 && hex(src[i + 2]) >= 0) {
+      dst[o++] = (char)((hex(src[i + 1]) << 4) | hex(src[i + 2]));
+      i += 2;
+    } else {
+      dst[o++] = src[i];
+    }
+  }
+  dst[o] = 0;
+}
+
+static const char SETUP_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0c10">
+<title>XiaoCam Setup</title>
+<style>
+  :root{--bg:#0a0c10;--panel:#11161f;--panel2:#0c1118;--line:#1e2634;
+    --ink:#e7ecf3;--dim:#8b96a8;--amber:#f0a822}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+    -webkit-text-size-adjust:100%}
+  .wrap{max-width:520px;margin:0 auto;padding:20px 16px 44px}
+  .top{display:flex;align-items:center;gap:10px;padding:2px 0 16px}
+  .mark{width:22px;height:22px;border-radius:50%;border:2px solid var(--amber);position:relative;flex:0 0 auto}
+  .mark::after{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--amber)}
+  h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.02em}
+  .top a{margin-left:auto;font-size:13px;color:var(--amber);text-decoration:none}
+  .top a:hover{text-decoration:underline}
+  p.sub{color:var(--dim);margin:0 0 16px;font-size:13px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 0 14px}
+  .panel h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin:0 0 10px;font-weight:600}
+  label{display:block;font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);margin:12px 0 5px}
+  input{width:100%;min-height:44px;font:inherit;font-size:15px;padding:10px 12px;border-radius:10px;
+    border:1px solid var(--line);background:var(--panel2);color:var(--ink)}
+  input:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+  button{width:100%;min-height:46px;margin-top:14px;font:inherit;font-size:15px;font-weight:600;
+    border-radius:10px;border:1px solid var(--amber);background:var(--amber);color:#1a1204;cursor:pointer}
+  button:hover{background:#ffb733}
+  button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+  button.ghost{background:transparent;color:var(--ink);border-color:var(--line);font-weight:500}
+  .ap{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 12px;
+    border-radius:10px;background:var(--panel2);border:1px solid var(--line);margin-bottom:6px;cursor:pointer;
+    font:inherit;font-size:15px;color:var(--ink);text-align:left;min-height:48px;width:100%;
+    border-width:1px;font-weight:400}
+  .ap:hover{border-color:#2c3a4f;background:#131a26}
+  .ap strong{font-weight:500}
+  .ap span{color:var(--dim);font-size:12px;white-space:nowrap}
+  .empty{color:var(--dim);font-size:14px;padding:10px 2px}
+  #msg{font-size:14px;margin-top:10px;min-height:20px}
+  .ok{color:#59d68f}.err{color:#ff9a9d}
+  .links{display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:var(--dim);margin-top:6px}
+  .links a{color:var(--amber);text-decoration:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <span class="mark" aria-hidden="true"></span>
+    <h1>Setup</h1>
+    <a href="/" title="Back to the camera">Back to camera</a>
+  </header>
+  <p class="sub">Pick the Wi-Fi network the camera joins, then set a login for this device.</p>
+
+  <section class="panel">
+    <h2>Wi-Fi networks</h2>
+    <div id="list" class="empty">Scanning…</div>
+    <button class="ghost" onclick="scan()" title="Search for Wi-Fi networks again">Scan again</button>
+  </section>
+
+  <section class="panel">
+    <h2>Join a network</h2>
+    <label for="ssid">Network name</label>
+    <input id="ssid" placeholder="Network name" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+    <label for="pass">Password</label>
+    <input id="pass" type="password" placeholder="Password" autocomplete="off">
+    <button onclick="go()" title="Save the network and restart the camera">Save and connect</button>
+    <div id="msg" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Device login</h2>
+    <p class="sub" style="margin:0 0 4px">When both fields are set, the camera asks for this login. Leave the password empty to remove the login.</p>
+    <label for="user">User name</label>
+    <input id="user" placeholder="User name" autocomplete="username">
+    <label for="passw">Password</label>
+    <input id="passw" type="password" placeholder="Password" autocomplete="new-password">
+    <button onclick="saveAuth()" title="Save the login for this camera">Save login</button>
+    <div id="amsg" role="status" aria-live="polite"></div>
+  </section>
+
+  <nav class="links">
+    <a href="/" title="Back to the camera">Camera</a>
+    <a href="/clips" title="Browse clips on the SD card">Clips</a>
+    <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
+  </nav>
+</div>
+<script>
+(function(){
+  "use strict";
+
+  function $(id){ return document.getElementById(id); }
+
+  function escapeHtml(s){
+    return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+
+  function pick(name){
+    $("ssid").value = name;
+    $("pass").focus();
+  }
+
+  async function scan(){
+    const list = $("list");
+    list.className = "empty";
+    list.textContent = "Scanning…";
+    try{
+      const r = await fetch("/scan", {credentials:"same-origin"});
+      if (!r.ok) throw new Error(r.status === 401 ? "Login required. Reload the page." : "HTTP " + r.status);
+      const nets = await r.json();
+      if (!nets.length){
+        list.textContent = "No networks found. Move the camera closer to the router, then scan again.";
+        return;
+      }
+      nets.sort(function(a,b){ return b.rssi - a.rssi; });
+      list.className = "";
+      list.textContent = "";
+      const frag = document.createDocumentFragment();
+      nets.forEach(function(n){
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "ap";
+        b.title = "Use this network";
+        b.innerHTML = "<strong>" + escapeHtml(n.ssid || "(hidden network)") + "</strong><span>" +
+          (n.lock ? "&#128274; " : "") + n.rssi + " dBm · ch " + n.ch + "</span>";
+        b.onclick = function(){ pick(n.ssid || ""); };
+        frag.appendChild(b);
+      });
+      list.appendChild(frag);
+    }catch(e){
+      list.className = "empty";
+      list.textContent = "Scan failed. " + e.message;
+    }
+  }
+
+  async function go(){
+    const ssid = $("ssid").value.trim();
+    const pass = $("pass").value;
+    const msg = $("msg");
+    if (!ssid){
+      msg.className = "err";
+      msg.textContent = "Enter a network name.";
+      return;
+    }
+    msg.className = "";
+    msg.textContent = "Saving…";
+    try{
+      const r = await fetch("/connect?ssid=" + encodeURIComponent(ssid) + "&pass=" + encodeURIComponent(pass),
+                            {credentials:"same-origin"});
+      const text = await r.text();
+      msg.className = r.ok ? "ok" : "err";
+      msg.textContent = text || (r.ok ? "Saved." : "Save failed.");
+    }catch(e){
+      msg.className = "ok";
+      msg.textContent = "Saved. The camera is restarting and will join that network.";
+    }
+  }
+
+  async function saveAuth(){
+    const user = $("user").value.trim();
+    const pass = $("passw").value;
+    const msg = $("amsg");
+    if (!user){
+      msg.className = "err";
+      msg.textContent = "Enter a user name.";
+      return;
+    }
+    msg.className = "";
+    msg.textContent = "Saving…";
+    try{
+      const r = await fetch("/setauth?user=" + encodeURIComponent(user) + "&pass=" + encodeURIComponent(pass),
+                            {method:"POST", credentials:"same-origin"});
+      const text = await r.text();
+      msg.className = r.ok ? "ok" : "err";
+      msg.textContent = text || (r.ok ? "Saved." : "Save failed.");
+    }catch(e){
+      msg.className = "err";
+      msg.textContent = "Save failed. " + e.message;
+    }
+  }
+
+  window.scan = scan;
+  window.go = go;
+  window.saveAuth = saveAuth;
+  scan();
+})();
+</script>
+</body>
+</html>)rawliteral";
+
+static esp_err_t setup_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  httpd_resp_set_type(req, "text/html");
+  return httpd_resp_send(req, SETUP_HTML, HTTPD_RESP_USE_STRLEN);
+}
+
+// POST /setauth?user=NAME&pass=SECRET
+// Stores the login for this device. When a login already exists the request
+// must be authenticated, so a stranger on the AP cannot take the camera over.
+// Sending an empty password clears the login and re-opens the device.
+static esp_err_t setauth_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  char query[256] = {0};
+  char userEnc[100] = {0}, passEnc[200] = {0};
+  char user[64] = {0}, pass[128] = {0};
+
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "user", userEnc, sizeof(userEnc)) != ESP_OK) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing user");
+    return ESP_FAIL;
+  }
+  if (httpd_query_key_value(query, "pass", passEnc, sizeof(passEnc)) != ESP_OK) {
+    passEnc[0] = 0;
+  }
+
+  urlDecode(user, sizeof(user), userEnc);
+  urlDecode(pass, sizeof(pass), passEnc);
+
+  if (user[0] == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty user");
+    return ESP_FAIL;
+  }
+
+  saveAuthToNVS(user, pass);
+
+  httpd_resp_set_type(req, "text/plain");
+  if (pass[0] == 0) {
+    return httpd_resp_send(req, "Login cleared. The device is open on this network.", HTTPD_RESP_USE_STRLEN);
+  }
+  return httpd_resp_send(req, "Login saved. Reload the page and sign in.", HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t scan_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  // Scanning needs the STA interface, so hop to AP+STA just for the sweep and
+  // return to pure AP afterwards.
+  // Scanning needs the STA interface. Only promote to AP+STA when we are not
+  // already connected as a station, and never leave the STA link down.
+  const bool staUp = (WiFi.status() == WL_CONNECTED);
+  if (!staUp) {
+    WiFi.mode(WIFI_AP_STA);
+    delay(50);
+  }
+
+  WiFi.scanDelete();
+  int n = WiFi.scanNetworks(/*async=*/false, /*show_hidden=*/true);
+
+  String json = "[";
+  for (int i = 0; i < n; ++i) {
+    String name = WiFi.SSID(i);
+    name.replace("\\", "\\\\");
+    name.replace("\"", "\\\"");
+    const bool locked = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+    if (i) json += ",";
+    json += "{\"ssid\":\"" + name + "\"";
+    json += ",\"rssi\":" + String(WiFi.RSSI(i));
+    json += ",\"ch\":" + String(WiFi.channel(i));
+    json += ",\"auth\":" + String((int)WiFi.encryptionType(i));
+    json += ",\"lock\":";
+    json += locked ? "true" : "false";
+    json += "}";
+  }
+  json += "]";
+
+  WiFi.scanDelete();  // free the scan result buffer
+
+  if (!staUp) {
+    WiFi.mode(WIFI_AP);   // back to a quiet AP; scan data is already copied
+  }
+
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, json.c_str(), json.length());
+}
+
+static esp_err_t connect_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  char query[512] = {0};
+  char ssidEnc[200] = {0}, passEnc[300] = {0};
+  char ssid[100] = {0}, pass[200] = {0};
+
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "ssid", ssidEnc, sizeof(ssidEnc)) != ESP_OK) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing ssid");
+    return ESP_FAIL;
+  }
+  if (httpd_query_key_value(query, "pass", passEnc, sizeof(passEnc)) != ESP_OK) {
+    passEnc[0] = 0;   // open network
+  }
+
+  urlDecode(ssid, sizeof(ssid), ssidEnc);
+  urlDecode(pass, sizeof(pass), passEnc);
+
+  if (ssid[0] == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty ssid");
+    return ESP_FAIL;
+  }
+
+  Preferences prefs;
+  if (prefs.begin("wificfg", false)) {
+    prefs.putString("ssid", ssid);
+    prefs.putString("pass", pass);
+    prefs.end();
+  } else {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nvs open failed");
+    return ESP_FAIL;
+  }
+
+  Serial.printf("[setup] saved SSID '%s' (%u-char password), rebooting\n",
+                ssid, (unsigned)strlen(pass));
+
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_sendstr(req, "Saved. Rebooting and joining that network...");
+  vTaskDelay(pdMS_TO_TICKS(1200));
+  ESP.restart();
+  return ESP_OK;
+}
+
+// Server certificate stored in NVS; populated at first boot or via setup page
+// static const uint8_t XIAO_SERVER_CERT[] = {...};
+static const size_t XIAO_SERVER_CERT_LEN = 0;  // length filled from NVS at runtime
+
+// Server private key stored in NVS; populated at first boot or via setup page
+// static const uint8_t XIAO_SERVER_KEY[] = {...};
+static const size_t XIAO_SERVER_KEY_LEN = 0;  // length filled from NVS at runtime
+
+// Register every route on a given server instance. Each httpd instance keeps
+// its own URI table, so this must run for the HTTP *and* the HTTPS server.
+
+static void saveAppSettingsToNVS();
+
+static esp_err_t settings_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  char buf[1024] = {0};
+  // Parse query parameters from the URL
+  if (httpd_req_get_url_query_str(req, buf, sizeof(buf)) == ESP_OK) {
+    // Parse individual parameters
+    char value[64] = {0};
+
+    // Motion enabled (0/1)
+    if (httpd_query_key_value(buf, "motionEnabled", value, sizeof(value)) == ESP_OK) {
+      g_motionEnabled = (atoi(value) != 0);
+    }
+
+    // Resolution index (0-8)
+    if (httpd_query_key_value(buf, "resolutionIndex", value, sizeof(value)) == ESP_OK) {
+      int idx = atoi(value);
+      if (idx >= 0 && idx <= 8) g_resolutionIndex = (uint8_t)idx;
+    }
+
+    // Quality index (0-8, maps to 10-63)
+    if (httpd_query_key_value(buf, "qualityIndex", value, sizeof(value)) == ESP_OK) {
+      int idx = atoi(value);
+      if (idx >= 0 && idx <= 8) g_qualityIndex = (uint8_t)idx;
+    }
+
+    // Motion threshold index (0-8, maps to CAMERA_MOTION_THRESHOLD_OPTIONS)
+    if (httpd_query_key_value(buf, "motionThreshIndex", value, sizeof(value)) == ESP_OK) {
+      int idx = atoi(value);
+      if (idx >= 0 && idx <= 8) {
+        g_motionThreshIndex = (uint8_t)idx;
+        // Update motion detection threshold
+        MOTION_THRESHOLD = CAMERA_MOTION_THRESHOLD_OPTIONS[g_motionThreshIndex];
+      }
+    }
+
+    // Frame interval (10-5000 ms)
+    if (httpd_query_key_value(buf, "frameIntervalMs", value, sizeof(value)) == ESP_OK) {
+      int ms = atoi(value);
+      if (ms >= 10 && ms <= 5000) {
+        g_frameIntervalMs = (uint16_t)ms;
+      }
+    }
+
+    // BLE enabled (0/1)
+    if (httpd_query_key_value(buf, "bleEnabled", value, sizeof(value)) == ESP_OK) {
+      g_bleEnabled = (atoi(value) != 0);
+      // Can disable/enable BLE advertising here if needed
+    }
+
+    // Snapshot save enabled (0/1)
+    if (httpd_query_key_value(buf, "snapshotSave", value, sizeof(value)) == ESP_OK) {
+      g_snapshotSaveEnabled = (atoi(value) != 0);
+    }
+
+    // Clip length in seconds (10-3600)
+    if (httpd_query_key_value(buf, "clipSeconds", value, sizeof(value)) == ESP_OK) {
+      int secs = atoi(value);
+      if (secs >= 10 && secs <= 3600) g_clipDurationSec = (uint16_t)secs;
+    }
+
+    // Apply everything to the sensor in one pass, then persist.
+    if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) == pdTRUE) {
+      restoreJpegModeLocked();
+      xSemaphoreGive(g_cam_mutex);
+    }
+
+    // Save all settings to NVS
+    saveAppSettingsToNVS();
+    
+    httpd_resp_set_type(req, "application/json");
+    const char resp[] = "{\"status\":\"ok\"}";
+    httpd_resp_send(req, resp, sizeof(resp) - 1);
+  } else {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No query");
+  }
+  return ESP_OK;
+}
+
+// Save all app settings to NVS
+static void saveAppSettingsToNVS() {
+  Preferences prefs;
+  prefs.begin("xicamcfg", false);
+  prefs.putBool("motionEnabled", g_motionEnabled);
+  prefs.putUChar("resolutionIndex", g_resolutionIndex);
+  prefs.putUChar("qualityIndex", g_qualityIndex);
+  // NVS keys are limited to 15 characters. Keep them short: "motionThreshIndex"
+  // (17) and "snapshotSaveEnabled" (20) were silently rejected by NVS, which is
+  // why those two settings came back as defaults after every reboot.
+  prefs.putUChar("motionThresh", g_motionThreshIndex);
+  prefs.putUShort("frameIntervalMs", g_frameIntervalMs);
+  prefs.putBool("bleEnabled", g_bleEnabled);
+  prefs.putBool("snapSave", g_snapshotSaveEnabled);
+  prefs.putUShort("clipSecs", g_clipDurationSec);
+
+  SensorBlob blob;
+  blob.magic = SENSOR_BLOB_MAGIC;
+  blob.s     = g_sensor;
+  prefs.putBytes("sensor", &blob, sizeof(blob));
+
+  prefs.end();
+}
+
+// Load all app settings from NVS
+static void loadAppSettingsFromNVS() {
+  Preferences prefs;
+  prefs.begin("xicamcfg", true);  // read-only
+  g_motionEnabled = prefs.getBool("motionEnabled", true);
+  g_resolutionIndex = prefs.getUChar("resolutionIndex", 5);
+  if (g_resolutionIndex > 8) g_resolutionIndex = 5;
+  g_qualityIndex = prefs.getUChar("qualityIndex", 3);
+  if (g_qualityIndex > 8) g_qualityIndex = 3;
+  g_motionThreshIndex = prefs.getUChar("motionThresh", 3);
+  if (g_motionThreshIndex > 8) g_motionThreshIndex = 3;
+  g_frameIntervalMs = prefs.getUShort("frameIntervalMs", 100);
+  if (g_frameIntervalMs < 10 || g_frameIntervalMs > 5000) g_frameIntervalMs = 100;
+  g_bleEnabled = prefs.getBool("bleEnabled", true);
+  g_snapshotSaveEnabled = prefs.getBool("snapSave", true);
+  g_clipDurationSec = prefs.getUShort("clipSecs", 60);
+  if (g_clipDurationSec < 10 || g_clipDurationSec > 3600) g_clipDurationSec = 60;
+
+  // Only adopt the stored tuning block when it matches this build's layout;
+  // otherwise keep the struct defaults.
+  SensorBlob blob;
+  if (prefs.getBytesLength("sensor") == sizeof(blob) &&
+      prefs.getBytes("sensor", &blob, sizeof(blob)) == sizeof(blob) &&
+      blob.magic == SENSOR_BLOB_MAGIC) {
+    g_sensor = blob.s;
+  }
+
+  prefs.end();
+}
+
+// Apply loaded settings to camera hardware
+static void applyCameraSettingsFromNVS() {
+  loadAppSettingsFromNVS();
+  // Reconfigure camera with saved settings
+  MOTION_THRESHOLD = CAMERA_MOTION_THRESHOLD_OPTIONS[g_motionThreshIndex];
+  sensor_t* s = esp_camera_sensor_get();
+  if (s) {
+    setCameraMode(PIXFORMAT_JPEG, CAMERA_FRAMESIZE_OPTIONS[g_resolutionIndex],
+                  CAMERA_QUALITY_OPTIONS[g_qualityIndex]);
+    applySensorSettings(s);
+  }
+}
+
+// =========================
+// Still capture + settings snapshot
+// =========================
+// GET /capture -> one JPEG frame.
+// This is the endpoint a phone app uses to save an image without an SD card:
+// it returns the frame directly in the response body.
+//   ?save=1 / ?save=0 overrides the stored "save snapshots to SD" preference.
+static esp_err_t capture_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  bool saveToSd = g_snapshotSaveEnabled;
+  char query[96] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char v[8] = {0};
+    if (httpd_query_key_value(query, "save", v, sizeof(v)) == ESP_OK) {
+      saveToSd = (atoi(v) != 0);
+    }
+  }
+
+  if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) != pdTRUE) return ESP_FAIL;
+
+  // A motion check may have left the sensor in grayscale. Force JPEG mode and
+  // re-apply tuning before grabbing, otherwise the "still" comes back as raw
+  // grayscale bytes with an image/jpeg content type.
+  restoreJpegModeLocked();
+  delay(30);  // let the sensor settle after the mode switch
+
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    xSemaphoreGive(g_cam_mutex);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "capture failed");
+    return ESP_FAIL;
+  }
+
+  // Copy out under the lock so the frame buffer can be returned immediately
+  // and a concurrent stream/record cannot recycle it mid-send.
+  const size_t   len    = fb->len;
+  const bool     isJpeg = (fb->format == PIXFORMAT_JPEG);
+  uint8_t* copy = (uint8_t*)ps_malloc(len);
+  if (copy) memcpy(copy, fb->buf, len);
+  esp_camera_fb_return(fb);
+  xSemaphoreGive(g_cam_mutex);
+
+  if (!copy) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    return ESP_FAIL;
+  }
+
+  if (saveToSd && g_sdAvailable && isJpeg) {
+    char path[48];
+    snprintf(path, sizeof(path), "/snap_%06lu.jpg", (unsigned long)g_snapshotCounter++);
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+      File f = SD.open(path, FILE_WRITE);
+      if (f) {
+        f.write(copy, len);
+        f.close();
+      }
+      xSemaphoreGive(g_sd_mutex);
+    }
+  }
+
+  httpd_resp_set_type(req, isJpeg ? "image/jpeg" : "application/octet-stream");
+  httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  esp_err_t res = httpd_resp_send(req, (const char*)copy, len);
+  free(copy);
+  return res;
+}
+
+// GET /sensor -> every current setting as JSON.
+// The web UI builds its controls from this, so labels can never drift away
+// from the firmware's option arrays the way the hardcoded selects did.
+static esp_err_t sensor_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  const SensorSettings& c = g_sensor;
+  String j = "{";
+  j += "\"resolutionIndex\":"   + String(g_resolutionIndex);
+  j += ",\"qualityIndex\":"      + String(g_qualityIndex);
+  j += ",\"motionThreshIndex\":" + String(g_motionThreshIndex);
+  j += ",\"frameIntervalMs\":"   + String(g_frameIntervalMs);
+  j += ",\"motionEnabled\":"     + String(g_motionEnabled ? 1 : 0);
+  j += ",\"bleEnabled\":"        + String(g_bleEnabled ? 1 : 0);
+  j += ",\"snapshotSave\":"      + String(g_snapshotSaveEnabled ? 1 : 0);
+  j += ",\"clipSeconds\":"       + String(g_clipDurationSec);
+  j += ",\"brightness\":"        + String(c.brightness);
+  j += ",\"contrast\":"          + String(c.contrast);
+  j += ",\"saturation\":"        + String(c.saturation);
+  j += ",\"sharpness\":"         + String(c.sharpness);
+  j += ",\"denoise\":"           + String(c.denoise);
+  j += ",\"ae_level\":"          + String(c.ae_level);
+  j += ",\"special_effect\":"    + String(c.special_effect);
+  j += ",\"wb_mode\":"           + String(c.wb_mode);
+  j += ",\"gainceiling\":"       + String(c.gainceiling);
+  j += ",\"agc_gain\":"          + String(c.agc_gain);
+  j += ",\"ae_value\":"          + String(c.ae_value);
+  j += ",\"awb\":"               + String(c.awb ? 1 : 0);
+  j += ",\"awb_gain\":"          + String(c.awb_gain ? 1 : 0);
+  j += ",\"aec\":"               + String(c.aec ? 1 : 0);
+  j += ",\"aec2\":"              + String(c.aec2 ? 1 : 0);
+  j += ",\"agc\":"               + String(c.agc ? 1 : 0);
+  j += ",\"bpc\":"               + String(c.bpc ? 1 : 0);
+  j += ",\"wpc\":"               + String(c.wpc ? 1 : 0);
+  j += ",\"raw_gma\":"           + String(c.raw_gma ? 1 : 0);
+  j += ",\"lenc\":"              + String(c.lenc ? 1 : 0);
+  j += ",\"dcw\":"               + String(c.dcw ? 1 : 0);
+  j += ",\"hmirror\":"           + String(c.hmirror ? 1 : 0);
+  j += ",\"vflip\":"             + String(c.vflip ? 1 : 0);
+  j += ",\"colorbar\":"          + String(c.colorbar ? 1 : 0);
+  j += "}";
+
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, j.c_str(), j.length());
+}
+
+static void registerHandlers(httpd_handle_t server) {
+  if (!server) return;
+
+    httpd_uri_t uris[] = {
+    { .uri="/",        .method=HTTP_GET, .handler=index_handler,   .user_ctx=NULL },
+    { .uri="/status",  .method=HTTP_GET, .handler=status_handler,  .user_ctx=NULL },
+    { .uri="/control", .method=HTTP_GET, .handler=control_handler, .user_ctx=NULL },
+    { .uri="/stream",  .method=HTTP_GET, .handler=stream_handler,  .user_ctx=NULL },
+    { .uri="/capture", .method=HTTP_GET, .handler=capture_handler, .user_ctx=NULL },
+    { .uri="/sensor",  .method=HTTP_GET, .handler=sensor_handler,  .user_ctx=NULL },
+    { .uri="/clips",   .method=HTTP_GET, .handler=clips_handler,   .user_ctx=NULL },
+    { .uri="/file",    .method=HTTP_GET, .handler=file_handler,    .user_ctx=NULL },
+    { .uri="/download", .method=HTTP_GET, .handler=download_handler, .user_ctx=NULL },
+    // Registered for both verbs: the handler reads the query string either way,
+    // and the UI POSTs. Keeping GET avoids breaking any existing caller.
+    { .uri="/settings", .method=HTTP_GET,  .handler=settings_handler, .user_ctx=NULL },
+    { .uri="/settings", .method=HTTP_POST, .handler=settings_handler, .user_ctx=NULL },
+    { .uri="/setup",   .method=HTTP_GET, .handler=setup_handler,   .user_ctx=NULL },
+    { .uri="/setauth", .method=HTTP_POST, .handler=setauth_handler, .user_ctx=NULL },
+    { .uri="/scan",    .method=HTTP_GET, .handler=scan_handler,    .user_ctx=NULL },
+    { .uri="/connect", .method=HTTP_GET, .handler=connect_handler, .user_ctx=NULL },
+  };
+
+  const size_t count = sizeof(uris) / sizeof(uris[0]);
+
+  for (size_t i = 0; i < count; i++) {
+    esp_err_t err = httpd_register_uri_handler(server, &uris[i]);
+    if (err != ESP_OK) {
+      Serial.printf("ERROR: registering %s failed (0x%x)\n", uris[i].uri, err);
+    }
+  }
+}
+
+static void startWebServer() {
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.server_port = 80;
+  config.ctrl_port = 32768;
+  // HTTPD_DEFAULT_CONFIG only reserves room for 8 routes; we register 11, so
+  // without this the last ones (/scan, /connect) silently fail to register.
+  config.max_uri_handlers = XIAOCAM_URI_COUNT + 2;
+
+  if (httpd_start(&httpd, &config) != ESP_OK) {
+    Serial.println("ERROR: httpd_start failed");
+    httpd = NULL;
+  } else {
+    registerHandlers(httpd);
+    Serial.println("Web server started on port 80");
+  }
+
+  // HTTPS (TLS) on port 443 — a separate server instance with its own handle.
+  httpd_ssl_config_t ssl_config = HTTPD_SSL_CONFIG_DEFAULT();
+  ssl_config.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
+  ssl_config.port_secure = 443;
+  ssl_config.httpd.max_uri_handlers = XIAOCAM_URI_COUNT + 2;
+  ssl_config.httpd.ctrl_port = 32769;
+  // Read server cert/key from NVS (populated once via setup page or first boot)
+  const char* nvs_cert = NULL;
+  size_t nvs_cert_len = 0;
+  const char* nvs_key = NULL;
+  size_t nvs_key_len = 0;
+  if (loadTLSFromNVS(&nvs_cert, &nvs_cert_len, &nvs_key, &nvs_key_len)) {
+    ssl_config.servercert = (const uint8_t*)nvs_cert;
+    ssl_config.servercert_len = nvs_cert_len;
+    ssl_config.prvtkey_pem = (const uint8_t*)nvs_key;
+    ssl_config.prvtkey_len = nvs_key_len;
+  } else {
+    ssl_config.servercert = NULL;
+    ssl_config.servercert_len = 0;
+    ssl_config.prvtkey_pem = NULL;
+    ssl_config.prvtkey_len = 0;
+    Serial.println("WARNING: No TLS cert/key in NVS; HTTPS will not start");
+  }
+  esp_err_t ssl_err = httpd_ssl_start(&httpd_secure, &ssl_config);
+  if (ssl_err == ESP_OK) {
+    registerHandlers(httpd_secure);
+    Serial.println("HTTPS server started on port 443");
+  } else {
+    httpd_secure = NULL;
+    Serial.printf("HTTPS start failed: 0x%x\n", ssl_err);
+  }
+}
+
+// =========================
+// Camera init
+// =========================
+static bool initCamera() {
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer   = LEDC_TIMER_0;
+
+  config.pin_d0       = Y2_GPIO_NUM;
+  config.pin_d1       = Y3_GPIO_NUM;
+  config.pin_d2       = Y4_GPIO_NUM;
+  config.pin_d3       = Y5_GPIO_NUM;
+  config.pin_d4       = Y6_GPIO_NUM;
+  config.pin_d5       = Y7_GPIO_NUM;
+  config.pin_d6       = Y8_GPIO_NUM;
+  config.pin_d7       = Y9_GPIO_NUM;
+
+  config.pin_xclk     = XCLK_GPIO_NUM;
+  config.pin_pclk     = PCLK_GPIO_NUM;
+  config.pin_vsync    = VSYNC_GPIO_NUM;
+  config.pin_href     = HREF_GPIO_NUM;
+
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+
+  config.pin_pwdn     = PWDN_GPIO_NUM;
+  config.pin_reset    = RESET_GPIO_NUM;
+
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+
+  config.frame_size   = CAMERA_FRAMESIZE;
+  config.jpeg_quality = CAMERA_JPEG_QUALITY;
+  config.fb_count     = CAMERA_FB_COUNT;
+  config.fb_location  = CAMERA_FB_IN_PSRAM;
+  config.grab_mode    = CAMERA_GRAB_LATEST;
+
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("ERROR: esp_camera_init failed: 0x%x\n", err);
+    return false;
+  }
+  return true;
+}
+
+// =========================
+// Arduino setup/loop
+// =========================
+static void startSetupAP();
+static void printAccessInfo();
+static void staConnectTask(void* arg);
+
+void setup() {
+  Serial.begin(115200);
+  delay(250);
+
+  // Let the Wi-Fi/PHY driver explain itself on the serial console.
+  esp_log_level_set("*", ESP_LOG_WARN);
+  esp_log_level_set("wifi", ESP_LOG_VERBOSE);
+  esp_log_level_set("phy", ESP_LOG_VERBOSE);
+  esp_log_level_set("esp_phy", ESP_LOG_VERBOSE);
+
+  Serial.println();
+  Serial.println("XIAO ESP32-S3 Sense Security Cam Starting...");
+
+  // Log WiFi disconnection reasons so auth failures are visible.
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      Serial.printf("[WiFi] Disconnected, reason=%d\n", info.wifi_sta_disconnected.reason);
+    }
+  });
+
+  // SD init (SPI) — failure is non-fatal; camera + web UI still work.
+  SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  if (!SD.begin(SD_CS)) {
+    Serial.println("SD init failed. Recording/clip browser disabled; streaming and controls still work.");
+    Serial.println("Insert a FAT32 microSD card and reboot to enable recording.");
+    g_sdAvailable = false;
+  } else {
+    Serial.println("SD card mounted.");
+    g_sdAvailable = true;
+  }
+
+  // Camera init
+  if (!initCamera()) {
+    Serial.println("ERROR: Camera init failed.");
+    while (true) delay(1000);
+  }
+  Serial.println("Camera initialized.");
+
+  // ---- Credentials ----
+  Preferences prefs;
+  String savedSsid, savedPass;
+  if (prefs.begin("wificfg", true)) {
+    savedSsid = prefs.getString("ssid", "");
+    savedPass = prefs.getString("pass", "");
+    prefs.end();
+  }
+  const bool haveCreds = savedSsid.length() > 0;
+  if (haveCreds) {
+    g_ssid = savedSsid;
+    g_pass = savedPass;
+    Serial.printf("Saved Wi-Fi credentials for '%s'.\n", g_ssid.c_str());
+  } else {
+    Serial.println("No saved credentials — starting setup AP.");
+  }
+  Serial.println();
+
+  // ---- Bring up our own AP FIRST so the device is always reachable ----
+  // (Previously this happened only after two 12s join attempts, so the AP
+  // did not exist for the first ~26 seconds after power-on.)
+  startSetupAP();
+
+  // Load BLE enabled setting from NVS early so it controls whether BLE starts
+  {
+    Preferences prefs;
+    if (prefs.begin("xicamcfg", true)) {
+      g_bleEnabled = prefs.getBool("bleEnabled", true);
+      prefs.end();
+    }
+  }
+
+  if (g_bleEnabled) {
+    // BLEDevice::init() must run before getServer(); without it the server
+    // pointer is null and createService() dereferences it, panicking on boot.
+    BLEDevice::init("XiaoCam");
+    BLEDevice::setPower(ESP_PWR_LVL_P9);
+
+    // Setup BLE GATT service for phone connectivity (before advertising)
+    BLEServer* pServer = BLEDevice::getServer();
+    if (!pServer) {
+      Serial.println("ERROR: BLE server unavailable; continuing without BLE");
+      g_bleEnabled = false;
+    } else {
+    static const uint16_t XIAO_SERVICE_UUID = 0xA0A0;
+    BLEService* pService = pServer->createService(BLEUUID(XIAO_SERVICE_UUID));
+
+  // Motion Status Characteristic (notify)
+  static const uint16_t MOTION_CHAR_UUID = 0xA0A1;
+  pMotionChar = pService->createCharacteristic(
+      BLEUUID(MOTION_CHAR_UUID),
+      BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pMotionChar->setValue("0");
+
+  // Clip Status Characteristic (notify)
+  static const uint16_t CLIP_CHAR_UUID = 0xA0A2;
+  pClipChar = pService->createCharacteristic(
+      BLEUUID(CLIP_CHAR_UUID),
+      BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pClipChar->setValue("idle");
+
+  // Capture Trigger Characteristic (write from phone)
+  static const uint16_t TRIGGER_CHAR_UUID = 0xA0A3;
+  pTriggerChar = pService->createCharacteristic(
+      BLEUUID(TRIGGER_CHAR_UUID),
+      BLECharacteristic::PROPERTY_WRITE
+  );
+  pTriggerChar->setValue("0");
+  pTriggerChar->setCallbacks(new TriggerWriteCallbacks());
+
+  // Device Info Characteristic (read)
+  static const uint16_t INFO_CHAR_UUID = 0xA0A4;
+  pInfoChar = pService->createCharacteristic(
+      BLEUUID(INFO_CHAR_UUID),
+      BLECharacteristic::PROPERTY_READ
+  );
+  pInfoChar->setValue("XiaoCam ESP32-S3");
+
+    pService->start();
+
+    BLEAdvertising* adv = BLEDevice::getAdvertising();
+    adv->setScanResponse(true);
+    BLEDevice::startAdvertising();
+    Serial.printf("BLE advertising as 'XiaoCam' (%s)\n",
+                  BLEDevice::getAddress().toString().c_str());
+
+    Serial.println("BLE service initialized with 4 characteristics");
+    }  // pServer valid
+  }
+  else {
+    Serial.println("BLE disabled per settings");
+  }
+
+  startWebServer();
+
+  // mDNS: the camera answers at http://xiaocam.local, so a computer or a
+  // phone on the same network does not need to know the IP address.
+  if (MDNS.begin("xiaocam")) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.println("mDNS ready: http://xiaocam.local");
+  } else {
+    Serial.println("WARNING: mDNS did not start; use the IP address");
+  }
+
+  // Load camera settings from NVS (applied to hardware on boot)
+  applyCameraSettingsFromNVS();
+
+  // ---- Then try to join the saved network, without blocking the AP/UI ----
+  if (haveCreds) {
+    xTaskCreate(staConnectTask, "sta_join", 4096, NULL, 1, NULL);
+  }
+
+  // Start recording first clip
+  g_clipStartMs = millis();
+  g_lastFrameMs = millis();
+  startNewClip(0);
+
+  printAccessInfo();
+}
+
+// Channel a nearby scanner reliably reports (the Mac sweep shows ch6), so our
+// own beacon can be identified in an external scan.
+static const int AP_CHANNEL = 6;
+
+static void startSetupAP() {
+  g_apMode = true;
+
+  // Deliberately vanilla: pure AP mode, default TX power, default max clients.
+  // Anything unusual here is one more variable between "driver says OK" and
+  // "a phone can actually see the beacon".
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_AP);
+  delay(100);
+
+  const bool apOk = WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL);
+  delay(200);
+
+  // Force plain 20 MHz and no power save: HT40 in a crowded 2.4 GHz band and
+  // modem sleep are both known sources of "AP exists but clients can't see or
+  // join it" behaviour.
+  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  if (!apOk) {
+    Serial.println("ERROR: softAP start failed.");
+    return;
+  }
+
+  wifi_mode_t m = WIFI_MODE_NULL;
+  esp_wifi_get_mode(&m);
+  uint8_t ch = 0;
+  wifi_second_chan_t sc = WIFI_SECOND_CHAN_NONE;
+  esp_wifi_get_channel(&ch, &sc);
+  int8_t txp = 0;
+  esp_wifi_get_max_tx_power(&txp);
+  uint8_t apMac[6] = {0}, staMac[6] = {0};
+  esp_wifi_get_mac(WIFI_IF_AP, apMac);
+  esp_wifi_get_mac(WIFI_IF_STA, staMac);
+
+  Serial.printf("AP up: SSID '%s'  password '%s'\n", AP_SSID, AP_PASS);
+  Serial.printf("  IP %s\n", WiFi.softAPIP().toString().c_str());
+  Serial.printf("  mode=%d channel=%d (req %d) txpower=%.1f dBm clients=%d\n",
+                (int)m, (int)ch, AP_CHANNEL, txp / 4.0f,
+                WiFi.softAPgetStationNum());
+  Serial.printf("  AP MAC %02X:%02X:%02X:%02X:%02X:%02X  STA MAC %02X:%02X:%02X:%02X:%02X:%02X\n",
+                apMac[0], apMac[1], apMac[2], apMac[3], apMac[4], apMac[5],
+                staMac[0], staMac[1], staMac[2], staMac[3], staMac[4], staMac[5]);
+
+  wifi_country_t country;
+  if (esp_wifi_get_country(&country) == ESP_OK) {
+    Serial.printf("  country=%c%c start_ch=%d nchan=%d policy=%d\n",
+                  country.cc[0], country.cc[1], country.schan, country.nchan,
+                  (int)country.policy);
+  }
+  wifi_bandwidth_t bw = WIFI_BW_HT20;
+  esp_wifi_get_bandwidth(WIFI_IF_AP, &bw);
+  wifi_ps_type_t ps = WIFI_PS_NONE;
+  esp_wifi_get_ps(&ps);
+  Serial.printf("  bandwidth=%d  ps=%d\n", (int)bw, (int)ps);
+}
+
+static void printAccessInfo() {
+  const bool sta = (WiFi.status() == WL_CONNECTED);
+  const String host = sta ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+
+  Serial.println("Open:");
+  Serial.printf("  UI:     http://%s/\n", host.c_str());
+  Serial.printf("  Setup:  http://%s/setup\n", host.c_str());
+  Serial.printf("  Stream: http://%s/stream\n", host.c_str());
+  Serial.printf("  Clips:  http://%s/clips\n", host.c_str());
+  if (!sta) {
+    Serial.printf("Join the '%s' AP (password '%s') to configure Wi-Fi.\n", AP_SSID, AP_PASS);
+  }
+}
+
+// Join the stored network in the background so the setup AP keeps serving.
+static void staConnectTask(void* arg) {
+  (void)arg;
+
+  // The STA interface must be enabled to join, so go AP+STA for the attempt.
+  WiFi.mode(WIFI_AP_STA);
+  vTaskDelay(pdMS_TO_TICKS(100));
+  WiFi.setAutoReconnect(false);
+
+  auto tryJoin = [](wifi_auth_mode_t auth, bool pmfRequired, uint32_t ms) -> bool {
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    wifi_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strncpy((char*)cfg.sta.ssid, g_ssid.c_str(), sizeof(cfg.sta.ssid) - 1);
+    strncpy((char*)cfg.sta.password, g_pass.c_str(), sizeof(cfg.sta.password) - 1);
+    cfg.sta.threshold.authmode = auth;
+    cfg.sta.pmf_cfg.capable = true;
+    cfg.sta.pmf_cfg.required = pmfRequired;
+    cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (e != ESP_OK) { Serial.printf(" set_config=0x%x", e); return false; }
+    e = esp_wifi_connect();
+    if (e != ESP_OK) { Serial.printf(" connect=0x%x", e); return false; }
+
+    const uint32_t t0 = millis();
+    while (millis() - t0 < ms) {
+      if (WiFi.status() == WL_CONNECTED) return true;
+      vTaskDelay(pdMS_TO_TICKS(250));
+      Serial.print(".");
+    }
+    return false;
+  };
+
+  Serial.printf("Joining '%s' (WPA3-SAE)...", g_ssid.c_str());
+  bool ok = tryJoin(WIFI_AUTH_WPA3_PSK, true, 12000);
+  Serial.println(ok ? " SUCCESS" : " FAILED");
+
+  if (!ok) {
+    Serial.print("Joining (WPA2-PSK)...");
+    ok = tryJoin(WIFI_AUTH_WPA2_PSK, false, 12000);
+    Serial.println(ok ? " SUCCESS" : " FAILED");
+  }
+
+  if (ok) {
+    g_apMode = false;  // station is now the primary link (AP stays up for setup)
+    Serial.printf("Joined '%s' — IP %s\n", g_ssid.c_str(), WiFi.localIP().toString().c_str());
+    // Stay in AP_STA so 192.168.4.1/setup keeps working for re-provisioning.
+  } else {
+    Serial.println("Join failed — staying in setup AP mode.");
+    esp_wifi_disconnect();
+    wifi_config_t blank;
+    memset(&blank, 0, sizeof(blank));
+    esp_wifi_set_config(WIFI_IF_STA, &blank);
+  }
+
+  vTaskDelete(NULL);
+}
+
+void loop() {
+  const uint32_t now = millis();
+
+  // Liveness heartbeat every 10s — makes "is the board actually running?"
+  // answerable from the serial log alone.
+  static uint32_t lastHeartbeat = 0;
+  if ((uint32_t)(now - lastHeartbeat) >= 10000) {
+    lastHeartbeat = now;
+    Serial.printf("[hb] %lus up=%lus mode=%s ip=%s clients=%d heap=%u frames=%lu\n",
+                  (unsigned long)(now / 1000),
+                  (unsigned long)(now / 1000),
+                  g_apMode ? "AP" : "STA",
+                  (g_apMode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str(),
+                  g_apMode ? WiFi.softAPgetStationNum() : (WiFi.status() == WL_CONNECTED ? 1 : 0),
+                  (unsigned)ESP.getFreeHeap(),
+                  (unsigned long)g_frameCounter);
+  }
+
+  // Motion check — only relevant when recording to SD; without an SD card,
+  // skip sensor reconfiguration so the live stream remains stable.
+  if (g_sdAvailable && g_motionEnabled && (uint32_t)(now - g_lastMotionCheckMs) >= MOTION_CHECK_MS) {
+    motionCheckAndUpdate(now);
+    g_lastMotionCheckMs = now;
+  }
+
+  // Simple color-based object detection enhancement
+  // The firmware streams JPEG frames; object detection is performed on the phone
+  // but we mark motion activity that the app can use for notifications
+  // Large motion areas trigger the recording state more aggressively
+  static uint32_t lastMotionMarkMs = 0;
+  if (g_motionActiveUntil > now && (uint32_t)(now - lastMotionMarkMs) >= 5000) {
+    lastMotionMarkMs = now;
+    // Keep motion active for 5s intervals if detected
+  }
+
+  // Update BLE characteristics for phone app
+  static uint32_t lastBleUpdate = 0;
+  if ((uint32_t)(now - lastBleUpdate) >= 500) {
+    lastBleUpdate = now;
+
+    // These stay null when BLE is disabled or failed to initialise.
+    if (pMotionChar && pClipChar) {
+      pMotionChar->setValue(g_motionEnabled ? "1" : "0");
+      pMotionChar->notify();
+
+      pClipChar->setValue(g_recordingEnabled ? "recording" : "idle");
+      pClipChar->notify();
+    }
+  }
+
+  // Determine whether we should write frames
+  bool shouldWriteFrames = g_sdAvailable && g_recordingEnabled;
+  if (g_motionEnabled) {
+    // record only when motion is active (or in hold window)
+    shouldWriteFrames = shouldWriteFrames && ((int32_t)(g_motionActiveUntil - now) > 0);
+  }
+
+  // Restart clip timing when recording resumes, otherwise a long idle period
+  // makes the very next frame rotate the clip immediately (deleting an old one).
+  static bool s_wasWriting = false;
+  if (shouldWriteFrames && !s_wasWriting) {
+    g_clipStartMs = now;
+    g_lastFrameMs = now;
+  }
+  s_wasWriting = shouldWriteFrames;
+
+  // Rotate clips by time only while actively writing frames (prevents empty clip spam)
+  if (shouldWriteFrames && (uint32_t)(now - g_clipStartMs) >= (uint32_t)g_clipDurationSec * 1000UL) {
+    uint8_t next = (uint8_t)((g_currentClipIndex + 1) % MAX_CLIPS);
+    if (!startNewClip(next)) {
+      g_clipStartMs = now; // prevent rapid retry
+    }
+  }
+
+  // Write a frame periodically only if we should
+  if (shouldWriteFrames && (uint32_t)(now - g_lastFrameMs) >= g_frameIntervalMs) {
+    if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) == pdTRUE) {
+      camera_fb_t* fb = esp_camera_fb_get();
+      if (fb) {
+        if (!saveCurrentFrameAsJpg(fb)) {
+          Serial.println("WARN: Failed to save frame to SD.");
+        }
+        esp_camera_fb_return(fb);
+      } else {
+        Serial.println("WARN: Camera frame capture failed.");
+      }
+      xSemaphoreGive(g_cam_mutex);
+      g_lastFrameMs = now;
+    }
+    // If we couldn't take the camera mutex (motion detection is active),
+    // just skip this frame; next loop() iteration will retry.
+  }
+
+  delay(1);
+}

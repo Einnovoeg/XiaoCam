@@ -1,0 +1,254 @@
+# XiaoCam
+
+![XiaoCam icon](assets/icon.png)
+
+XiaoCam turns a **Seeed Studio XIAO ESP32-S3 Sense** into a small network camera.
+It streams live video, records JPEG frames to a microSD card, records only when
+something moves, and gives you a web page that works on a phone and on a
+computer.
+
+The camera makes its own Wi-Fi access point on first boot, so you can set it up
+from a phone with no cable and no app.
+
+---
+
+## What it does
+
+**Live view and recording**
+
+- MJPEG live stream in the browser (`/stream`)
+- Records JPEG frames to a microSD card in numbered clip folders (`rec_000` … `rec_009`)
+- Motion detection: records only while something moves, then keeps recording for 10 seconds
+- Protects one clip from being overwritten
+- Downloads a whole clip as a `.tar` file with one click
+- Single JPEG still from `/capture` for apps, with or without an SD card
+
+**Web interface**
+
+- Works on a phone (390 px wide) and on a computer (1280 px and wider)
+- Status pill: Live / Recording / Offline
+- Shows recording state, motion state, frame count, SD card state, network mode, address and signal
+- Tooltips on every button and control
+- Clear loading, empty and error messages — no silent failures
+- Same look on the camera page, the clips page and the setup page
+
+**Camera settings** (kept in NVS, survive a reboot)
+
+| Setting | Values |
+|---|---|
+| Resolution | UXGA 2048×1536 down to QQVGA 160×120 |
+| JPEG quality | 10 (best) to 63 (smallest) |
+| Motion threshold | 5 (most sensitive) to 40 (least sensitive) |
+| Frame interval | 10 ms to 5000 ms |
+| Clip length | 30 s, 60 s, 2 min, 5 min |
+| Motion detection | on / off |
+| Bluetooth radio | on / off |
+| Save stills to SD | on / off |
+
+**Image tuning** (live, also saved)
+
+Brightness, contrast, saturation, sharpness, denoise, exposure level, gain
+ceiling, manual gain, manual exposure, special effect, white balance mode, and
+the auto white balance / auto exposure / auto gain / pixel correction / gamma /
+lens correction / downsize / mirror / flip / colour bar switches.
+
+**Network**
+
+- Starts its own access point `XiaoCam` (password `xiaocam123`) so it is always reachable
+- Wi-Fi scan and join from the `/setup` page; the network is saved in NVS
+- Answers at **http://xiaocam.local** on the local network (mDNS)
+- Falls back to the access point when the saved network cannot be joined
+
+**Security**
+
+- Per-device login (HTTP Basic auth) stored in NVS, never in the source
+- The device is open until you set a login on the `/setup` page
+- Credentials are compared in constant time
+- No certificate or private key is compiled into the firmware
+- Path checks block `../` traversal on `/file` and `/download`
+- Access point password is a fixed default: change it in the source before you
+  use the camera outside your own home
+
+**Bluetooth (BLE)**
+
+A GATT service (UUID `0xA0A0`) with four characteristics:
+
+| UUID | Use |
+|---|---|
+| `0xA0A1` | motion state (notify) |
+| `0xA0A2` | clip state (notify) |
+| `0xA0A3` | capture trigger (write) |
+| `0xA0A4` | device info (read) |
+
+---
+
+## Hardware
+
+- Seeed Studio XIAO ESP32-S3 Sense (camera and PSRAM)
+- microSD card, FAT32, 8–32 GB (optional but needed for recording)
+- USB-C data cable
+
+Wiring of the SD card on SPI (already set in `src/main.cpp`):
+
+| Signal | GPIO |
+|---|---|
+| CS | 21 |
+| MOSI | 9 |
+| MISO | 8 |
+| SCK | 7 |
+
+---
+
+## Install
+
+### 1. Get the tools
+
+Install [PlatformIO](https://platformio.org/) (the CLI, or the VS Code extension).
+
+```bash
+pip install platformio
+```
+
+### 2. Build
+
+```bash
+git clone https://github.com/Einnovoeg/XiaoCam.git
+cd XiaoCam
+pio run
+```
+
+### 3. Flash
+
+Connect the board with a USB-C data cable, then:
+
+```bash
+pio run -t upload
+```
+
+### 4. First start
+
+1. The camera starts the access point **XiaoCam** (password `xiaocam123`).
+2. Join that network from your phone or computer.
+3. Open **http://192.168.4.1** or **http://xiaocam.local**.
+4. Open **Setup**, pick your Wi-Fi network, enter the password, and press
+   **Save and connect**. The camera restarts and joins your network.
+5. On the same Setup page, set a **Device login**. After that, the camera asks
+   for it.
+
+To find the camera later, use `http://xiaocam.local` or look at the serial
+console (115200 baud) — the IP address is printed at boot.
+
+---
+
+## Web pages
+
+| Page | What it is for |
+|---|---|
+| `/` | Live view, record controls, camera settings, image tuning, still capture |
+| `/clips` | Clips on the SD card with thumbnails, free space, download |
+| `/setup` | Wi-Fi scan and join, device login |
+
+## HTTP API
+
+| Route | Method | Use |
+|---|---|---|
+| `/status` | GET | JSON: recording, motion, frames, clip, SD, network |
+| `/control?action=toggle` | GET | Start or stop recording |
+| `/control?action=protect` | GET | Protect the current clip |
+| `/control?action=motion_toggle` | GET | Motion detection on or off |
+| `/control?action=motion_threshold&value=N` | GET | Set the motion threshold (1–80) |
+| `/control?var=NAME&val=N` | GET | Set one image control (see `/sensor`) |
+| `/sensor` | GET | JSON: every current setting |
+| `/settings?...` | GET/POST | Save camera settings (see below) |
+| `/capture?save=0\|1` | GET | One JPEG frame |
+| `/stream` | GET | MJPEG stream |
+| `/clips` | GET | Clip browser |
+| `/file?path=/rec_000/frame_000001.jpg` | GET | One frame |
+| `/download?clip=current` | GET | Clip as a `.tar` file |
+| `/scan` | GET | Wi-Fi scan results |
+| `/connect?ssid=…&pass=…` | GET | Save Wi-Fi and restart |
+| `/setauth?user=…&pass=…` | POST | Save or clear the device login |
+| `/setup` | GET | Setup page |
+
+`/settings` accepts: `resolutionIndex`, `qualityIndex`, `motionThreshIndex`
+(zero-based, 0–8), `frameIntervalMs` (10–5000), `clipSeconds` (10–3600),
+`motionEnabled`, `bleEnabled`, `snapshotSave` (0/1).
+
+All routes except `/setup`, `/scan`, `/connect`, `/setauth` and `/` need the
+login once one is set. `/` needs it too.
+
+---
+
+## What works, and what does not
+
+This is an honest list. Please read it before you open an issue.
+
+**Tested and working**
+
+- Build and flash with PlatformIO
+- Wi-Fi access point, Wi-Fi scan, joining a network, reboot after save
+- Live stream, `/status`, `/sensor`, `/capture`
+- Camera settings and image tuning applied to the sensor
+- Web pages at 390 px and 1280 px wide, on a phone-sized and a desktop-sized window
+- Error and empty states (for example: no SD card)
+
+**Known problems and gaps**
+
+- **Settings after a reboot were reset in an earlier build.** The cause was
+  fixed: two NVS key names were longer than the 15-character NVS limit, so the
+  motion threshold and the snapshot switch never saved. The fix is in the
+  current source, but it has **not been re-tested on hardware after a reboot**.
+- **Recording, motion and clip download were not tested on hardware** because no
+  SD card was inserted during the last test run.
+- **BLE was not tested** with a real phone or a BLE scanner. The service
+  compiles and starts, but no client has connected yet.
+- **HTTPS does not start by default.** Port 443 needs a server certificate and
+  key in NVS, and there is no upload page for them yet. Use HTTP on your own
+  network only.
+- **HTTP Basic auth over plain HTTP is not encrypted.** On an open network
+  anyone who can watch the traffic can read the login. Add a certificate, or
+  use the camera only on a network you trust.
+- **The Android app in `android/` is unfinished** (it has no `MainActivity`) and
+  is not part of the published repository.
+- The access point password `xiaocam123` is a fixed default.
+- No OTA update, no time stamp on frames, no audio.
+- One camera per device; no multi-camera view.
+
+**Help wanted**
+
+If you can test a case above, or you can fix one, please do. Open an issue with
+what you tried, what happened, and your board and firmware version. Pull
+requests are welcome. Bug reports from real hardware are the most useful thing
+you can send.
+
+---
+
+## Project layout
+
+```
+src/main.cpp        the whole firmware: camera, SD, HTTP, BLE, settings, web pages
+platformio.ini      build settings for the XIAO ESP32-S3
+assets/icon.png     project icon
+LICENSE             MIT licence for this project
+NOTICE.md           credits and third-party licences
+```
+
+---
+
+## Support
+
+If XiaoCam is useful to you, you can buy me a coffee:
+[buymeacoffee.com/einnovoeg](https://buymeacoffee.com/einnovoeg)
+
+## Credits
+
+XiaoCam builds on the **Xiao-ESP32-S3-Spy-Cam** project by **Valley Tech**
+(`git.churchofmalware.org/Valleytech/Xiao-ESP32-S3-Spy-Cam`). Thank you for the
+original camera, recording and clip-download design.
+
+This firmware uses the Arduino-ESP32 core, ESP-IDF, esp32-camera, mbedTLS,
+FreeRTOS, and the ESP HTTP server. See [NOTICE.md](NOTICE.md) for the licences.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
