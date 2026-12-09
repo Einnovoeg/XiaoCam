@@ -29,6 +29,8 @@ from a phone with no cable and no app.
   and sound.
 - **Tools page.** Wi-Fi scan, Bluetooth scan, a PIN check, and a USB keyboard
   mode that types text into the computer the board is plugged into.
+- **Hardware page.** Battery percentage, a button or touch pad on any free pin
+  with a chosen action, and an I2C scan that names what it finds.
 - **Detects the fitted camera at boot.** It reads the sensor ID and probes the
   driver for the largest frame size that really works, then offers only those
   sizes in the UI. Swap an OV2640 for an OV3660 or OV5640 and it adapts without
@@ -187,6 +189,7 @@ back arrow to the home screen and the same footer links.
 | `/still` | Save one still picture to this device, with or without the SD card |
 | `/sound` | Record sound only: 5, 10, 15 or 30 seconds, to this device or also to the SD card |
 | `/tools` | Wi-Fi scan, Bluetooth scan, PIN check, and typing on a computer over USB |
+| `/hardware` | Battery percentage, buttons and touch pads, I2C scan |
 | `/wifi` | Join a network, device login, HTTPS certificate |
 | `/bluetooth` | BLE radio, service table, test trigger |
 | `/clips` | Clips on the SD card: free space, frames, download |
@@ -216,6 +219,10 @@ back arrow to the home screen and the same footer links.
 | `/audio?seconds=N&save=0\|1` | GET | Record the microphone (1–30 s) and return a WAV file |
 | `/blescan?seconds=N` | GET | JSON list of nearby Bluetooth devices (2–10 s) |
 | `/hid?enter=0\|1` | POST | Type the request body into the computer over USB |
+| `/power` | GET/POST | Battery voltage and percentage; set the divider pin and ratio |
+| `/inputs?detect=MS` | GET | Free pins, their state, and what each one is mapped to |
+| `/inputmap?pin=N&action=…` | POST | Set what a pin does: `none`, `photo`, `video`, `audio` |
+| `/i2c?sda=N&scl=N` | GET | Scan the I2C bus and name common devices |
 | `/control?action=newclip` | GET | Start a new clip (same as the BLE trigger) |
 | `/setup` | GET | Setup page |
 
@@ -271,6 +278,13 @@ This is an honest list. Please read it before you open an issue.
   hide the camera from a phone for their length.
 - **The PIN check is advice, not a test.** It rates what you type and lists
   common PINs. It does not try PINs on any lock or network.
+- **Battery percentage needs two resistors.** The XIAO ESP32-S3 and the Sense
+  have no battery-sense pin. Seeed says so. Wire BAT+ to D0, D0 to GND, two
+  equal resistors (200 kΩ is a good size), and the page reads about half the
+  cell voltage. Without them the page shows "No monitor".
+- **Button detection is a change, not an identity.** The board can only see
+  that a pin moved, not what is soldered to it. Press the button during the
+  4 second window, then pick the action.
 - No OTA update, no time stamp on frames.
 - Sound and video are separate files; there is no film with sound.
 - One camera per device; no multi-camera view.

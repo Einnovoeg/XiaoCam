@@ -11,6 +11,7 @@
 #include "esp_https_server.h"
 #include <SPI.h>
 #include <SD.h>
+#include <Wire.h>      // I2C scanner on the Hardware page
 #include "freertos/FreeRTOS.h"
 // PDM microphone (ESP-IDF I2S driver). The Sense board has a digital mic on
 // GPIO41 (data) and GPIO42 (clock).
@@ -449,8 +450,8 @@ static bool           g_httpsActive = false;  // true when port 443 is listening
 static void saveAppSettingsToNVS();
 
 // Number of URI handlers we register (keep in sync with registerHandlers()).
-// 11 pages plus 16 API entries (the settings API takes two verbs).
-#define XIAOCAM_URI_COUNT 27
+// 12 pages plus 19 API entries (settings and power take two verbs each).
+#define XIAOCAM_URI_COUNT 33
 
 // Set to true once an SD card mounts successfully. When false, the camera
 // and web UI still work; recording/motion are skipped and the /clips and
@@ -1052,6 +1053,10 @@ static const char PAGE_HEAD[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   .slider .head output{font:12px ui-monospace,Menlo,monospace;color:var(--amber)}
   input[type=range]{width:100%;margin:6px 0 0;accent-color:var(--amber);min-height:0;padding:0;background:none;border:0}
 
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+  .grid2 label{display:block;margin-bottom:4px}
+  .row select{max-width:54%;min-height:38px;background:#101722;color:var(--ink);
+    border:1px solid var(--line);border-radius:8px;font:inherit;font-size:12px;padding:0 6px}
   .list{display:flex;flex-direction:column;gap:6px}
   .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 12px;
     border:1px solid var(--line);border-radius:10px;background:var(--panel2);font-size:15px;min-height:48px}
@@ -1115,6 +1120,7 @@ static const char PAGE_FOOT[] PROGMEM = R"rawliteral(
   <a href="/clips" title="Clips on the SD card">Clips</a>
   <a href="/sound" title="Record sound">Audio</a>
   <a href="/tools" title="Scans, PIN check, USB keyboard">Tools</a>
+  <a href="/hardware" title="Battery, buttons and I2C">Hardware</a>
   <a href="/wifi" title="Wi-Fi and login">Wi-Fi</a>
   <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
 </nav>
@@ -1197,6 +1203,9 @@ static esp_err_t index_handler(httpd_req_t *req) {
       <a class="tile" href="/tools" title="Wi-Fi scan, Bluetooth scan, PIN check, USB keyboard">
         <svg viewBox="0 0 24 24"><path d="M14.5 5.5a3.5 3.5 0 014.9 4.9L8 21.8 3 22l.2-5L14.5 5.5z"/><path d="M13 7l4 4"/></svg>
         <b>Tools</b><em>Scans, PIN check, typing</em></a>
+      <a class="tile" href="/hardware" title="Battery level, buttons and touch pads, I2C scan">
+        <svg viewBox="0 0 24 24"><rect x="2" y="8" width="17" height="8" rx="2"/><path d="M22 11v2"/><path d="M6 12h6"/></svg>
+        <b>Hardware</b><em>Battery, buttons, I2C</em></a>
       <a class="tile" href="/wifi" title="Join a network and set the login">
         <svg viewBox="0 0 24 24"><path d="M4 9a13 13 0 0116 0M7 13a9 9 0 0110 0M10 17a4 4 0 014 0"/><circle cx="12" cy="20" r="1"/></svg>
         <b>Wi-Fi</b><em>Network, login, HTTPS</em></a>
@@ -2127,6 +2136,575 @@ static esp_err_t tools_handler(httpd_req_t *req) {
 }
 
 // ---------------------------------------------------------------------------
+// Hardware: battery gauge, button/touch inputs, and an I2C scanner.
+// ---------------------------------------------------------------------------
+// The XIAO ESP32-S3 (and the Sense) has NO battery-sense pin of its own: Seeed
+// wires BAT+ to the charger only. A percentage therefore needs two equal
+// resistors from BAT+ to a free ADC pin (D0 by default) and from that pin to
+// GND. This code reads that divider, scales it back up, and turns the voltage
+// into a percentage with a lithium-cell curve. If the divider is missing the
+// pin reads near zero, and the page says so instead of showing a fake number.
+//
+// The same idea applies to a button: the board cannot know what is soldered to
+// a pin, so it looks for a change. A button to GND pulls its pin low against
+// the internal pull-up. A touch pad changes the touch reading. You press the
+// button during a short window, the page reports which pin moved, and you then
+// choose what that pin should do.
+//
+// Free pins with the camera, SD card and microphone all wired:
+//   D0=1 D1=2 D2=3 D3=4 D4=5 D5=6 (all touch-capable), D6=43, D7=44.
+// D4/D5 are also the usual I2C pins, so do not use them for a button while an
+// I2C device is on the bus.
+
+struct HardwarePin {
+  uint8_t gpio;
+  const char *label;   // silkscreen name
+  bool touchCapable;   // TOUCH1..TOUCH6 on the ESP32-S3
+};
+
+static const HardwarePin HARDWARE_PINS[] = {
+  { 1, "D0", true}, { 2, "D1", true}, { 3, "D2", true}, { 4, "D3", true},
+  { 5, "D4", true}, { 6, "D5", true}, {43, "D6", false}, {44, "D7", false},
+};
+static const int HARDWARE_PIN_COUNT = sizeof(HARDWARE_PINS) / sizeof(HARDWARE_PINS[0]);
+
+// What a pin does when it is pressed. 0 means "not used".
+enum ButtonAction { BTN_NONE = 0, BTN_PHOTO = 1, BTN_VIDEO = 2, BTN_AUDIO = 3 };
+
+static uint8_t g_btnAction[50];        // index = GPIO number, 0 = unused
+static int     g_batPin   = 1;         // D0
+static float   g_batRatio = 2.0f;      // equal resistors
+static int     g_i2cSda   = 5;         // D4
+static int     g_i2cScl   = 6;         // D5
+
+static volatile bool g_btnPhotoWanted = false;
+static volatile bool g_btnAudioWanted = false;
+
+static const char *actionName(uint8_t a) {
+  switch (a) {
+    case BTN_PHOTO: return "photo";
+    case BTN_VIDEO: return "video";
+    case BTN_AUDIO: return "audio";
+    default:        return "none";
+  }
+}
+
+// Load the input map and the battery settings from NVS.
+static void loadHardwareConfig() {
+  Preferences prefs;
+  if (!prefs.begin("xicamcfg", true)) return;
+  g_batPin   = prefs.getInt("batPin", 1);
+  g_batRatio = (float)prefs.getInt("batRatioX100", 200) / 100.0f;
+  g_i2cSda   = prefs.getInt("i2cSda", 5);
+  g_i2cScl   = prefs.getInt("i2cScl", 6);
+  for (int i = 0; i < HARDWARE_PIN_COUNT; ++i) {
+    char key[12];
+    snprintf(key, sizeof(key), "btn%d", HARDWARE_PINS[i].gpio);
+    g_btnAction[HARDWARE_PINS[i].gpio] = (uint8_t)prefs.getInt(key, 0);
+  }
+  prefs.end();
+}
+
+static void saveHardwareConfig() {
+  Preferences prefs;
+  if (!prefs.begin("xicamcfg", false)) return;
+  prefs.putInt("batPin", g_batPin);
+  prefs.putInt("batRatioX100", (int)(g_batRatio * 100.0f));
+  prefs.putInt("i2cSda", g_i2cSda);
+  prefs.putInt("i2cScl", g_i2cScl);
+  for (int i = 0; i < HARDWARE_PIN_COUNT; ++i) {
+    char key[12];
+    snprintf(key, sizeof(key), "btn%d", HARDWARE_PINS[i].gpio);
+    prefs.putInt(key, (int)g_btnAction[HARDWARE_PINS[i].gpio]);
+  }
+  prefs.end();
+}
+
+// Read the battery divider. Returns false when no divider is fitted.
+// 16 samples with a short gap: one ADC reading is noisy, and the gap keeps the
+// ESP32 ADC from averaging correlated samples.
+static bool readBattery(uint32_t *batteryMv, uint8_t *percent) {
+  uint32_t sum = 0;
+  for (int i = 0; i < 16; ++i) {
+    sum += analogReadMilliVolts(g_batPin);
+    delay(2);
+  }
+  const uint32_t pinMv = sum / 16;
+  const uint32_t batMv = (uint32_t)((float)pinMv * g_batRatio);
+  *batteryMv = batMv;
+
+  // A cell below 3.0 V is dead or absent; above 4.4 V means the divider or the
+  // ratio is wrong. Both cases report "not present" rather than a wrong number.
+  if (batMv < 3000 || batMv > 4400) {
+    *percent = 0;
+    return false;
+  }
+
+  // Open-circuit lithium curve, 3.20 V to 4.20 V.
+  static const struct { uint32_t mv; uint8_t pct; } CURVE[] = {
+    {4200, 100}, {4100, 90}, {4000, 80}, {3900, 70}, {3800, 60},
+    {3700, 45},  {3600, 30}, {3500, 20}, {3400, 10}, {3300, 5}, {3200, 0},
+  };
+  if (batMv >= CURVE[0].mv) { *percent = 100; return true; }
+  for (size_t i = 1; i < sizeof(CURVE) / sizeof(CURVE[0]); ++i) {
+    if (batMv >= CURVE[i].mv) {
+      const uint32_t hi = CURVE[i - 1].mv, lo = CURVE[i].mv;
+      const uint8_t hiP = CURVE[i - 1].pct, loP = CURVE[i].pct;
+      const float t = (float)(batMv - lo) / (float)(hi - lo);
+      *percent = (uint8_t)(loP + t * (hiP - loP));
+      return true;
+    }
+  }
+  *percent = 0;
+  return true;
+}
+
+// GET /power?detect=1  -> battery reading and the current divider settings.
+// POST /power?pin=N&ratio=2.0 -> save the divider pin and ratio.
+static esp_err_t power_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  char query[128] = {0};
+  const bool haveQuery = (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK);
+
+  if (req->method == HTTP_POST && haveQuery) {
+    char v[16] = {0};
+    if (httpd_query_key_value(query, "pin", v, sizeof(v)) == ESP_OK) {
+      const int pin = atoi(v);
+      bool ok = false;
+      for (int i = 0; i < HARDWARE_PIN_COUNT; ++i) if (HARDWARE_PINS[i].gpio == pin) ok = true;
+      if (!ok) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Pick one of the free pins");
+        return ESP_FAIL;
+      }
+      g_batPin = pin;
+    }
+    if (httpd_query_key_value(query, "ratio", v, sizeof(v)) == ESP_OK) {
+      const float r = atof(v);
+      if (r < 1.0f || r > 5.0f) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Ratio must be between 1 and 5");
+        return ESP_FAIL;
+      }
+      g_batRatio = r;
+    }
+    saveHardwareConfig();
+    analogSetPinAttenuation(g_batPin, ADC_11db);
+  }
+
+  uint32_t mv = 0;
+  uint8_t pct = 0;
+  const bool present = readBattery(&mv, &pct);
+
+  String j = "{\"present\":";
+  j += present ? "true" : "false";
+  j += ",\"pin\":" + String(g_batPin);
+  j += ",\"ratio\":" + String(g_batRatio, 2);
+  j += ",\"mv\":" + String(mv);
+  j += ",\"percent\":" + String(pct);
+  j += "}";
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, j.c_str(), j.length());
+}
+
+// GET /inputs?detect=MS
+// Without detect: report every free pin and the stored action map.
+// With detect: watch for a change for MS milliseconds (max 10 s) and list the
+// pins that moved. That is how a button with unknown wiring is found: the page
+// tells you to press it while the window is open.
+static esp_err_t inputs_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  int detectMs = 0;
+  char query[96] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char v[12] = {0};
+    if (httpd_query_key_value(query, "detect", v, sizeof(v)) == ESP_OK) detectMs = atoi(v);
+  }
+  if (detectMs < 500) detectMs = 0;
+  if (detectMs > 10000) detectMs = 10000;
+
+  // Baseline for every pin: pull-up on, touch reading taken once.
+  int level[HARDWARE_PIN_COUNT];
+  int touch[HARDWARE_PIN_COUNT];
+  bool moved[HARDWARE_PIN_COUNT];
+  for (int i = 0; i < HARDWARE_PIN_COUNT; ++i) {
+    pinMode(HARDWARE_PINS[i].gpio, INPUT_PULLUP);
+    delay(2);
+    level[i] = digitalRead(HARDWARE_PINS[i].gpio);
+    touch[i] = HARDWARE_PINS[i].touchCapable ? touchRead(HARDWARE_PINS[i].gpio) : -1;
+    moved[i] = false;
+  }
+
+  if (detectMs > 0) {
+    const uint32_t start = millis();
+    while ((uint32_t)(millis() - start) < (uint32_t)detectMs) {
+      for (int i = 0; i < HARDWARE_PIN_COUNT; ++i) {
+        const int lv = digitalRead(HARDWARE_PINS[i].gpio);
+        if (lv != level[i]) moved[i] = true;
+        if (HARDWARE_PINS[i].touchCapable) {
+          const int tv = touchRead(HARDWARE_PINS[i].gpio);
+          // A finger drops the reading by a clear margin; a small drift does not.
+          if (touch[i] > 0 && tv > 0 && abs(tv - touch[i]) > (touch[i] / 4)) moved[i] = true;
+          touch[i] = tv > 0 ? (touch[i] * 3 + tv) / 4 : tv;
+        }
+      }
+      delay(25);
+    }
+  }
+
+  String j = "{\"pins\":[";
+  for (int i = 0; i < HARDWARE_PIN_COUNT; ++i) {
+    if (i) j += ",";
+    j += "{\"gpio\":" + String(HARDWARE_PINS[i].gpio);
+    j += ",\"label\":\"" + String(HARDWARE_PINS[i].label) + "\"";
+    j += ",\"touch\":" + String(HARDWARE_PINS[i].touchCapable ? 1 : 0);
+    j += ",\"level\":" + String(level[i]);
+    j += ",\"touchRaw\":" + String(touch[i]);
+    j += ",\"moved\":";
+    j += moved[i] ? "true" : "false";
+    j += ",\"action\":\"" + String(actionName(g_btnAction[HARDWARE_PINS[i].gpio])) + "\"";
+    j += "}";
+  }
+  j += "],\"detectMs\":" + String(detectMs) + "}";
+
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, j.c_str(), j.length());
+}
+
+// POST /inputmap?pin=N&action=none|photo|video|audio
+static esp_err_t inputmap_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  char query[96] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "pin and action are required");
+    return ESP_FAIL;
+  }
+
+  char pinStr[8] = {0}, action[12] = {0};
+  if (httpd_query_key_value(query, "pin", pinStr, sizeof(pinStr)) != ESP_OK ||
+      httpd_query_key_value(query, "action", action, sizeof(action)) != ESP_OK) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "pin and action are required");
+    return ESP_FAIL;
+  }
+
+  const int pin = atoi(pinStr);
+  bool known = false;
+  for (int i = 0; i < HARDWARE_PIN_COUNT; ++i) if (HARDWARE_PINS[i].gpio == pin) known = true;
+  if (!known) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "That pin is not free");
+    return ESP_FAIL;
+  }
+
+  uint8_t code = BTN_NONE;
+  if (strcmp(action, "photo") == 0)      code = BTN_PHOTO;
+  else if (strcmp(action, "video") == 0) code = BTN_VIDEO;
+  else if (strcmp(action, "audio") == 0) code = BTN_AUDIO;
+  else if (strcmp(action, "none") != 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown action");
+    return ESP_FAIL;
+  }
+
+  g_btnAction[pin] = code;
+  saveHardwareConfig();
+
+  String j = "{\"pin\":" + String(pin) + ",\"action\":\"" + String(actionName(code)) + "\"}";
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, j.c_str(), j.length());
+}
+
+// GET /i2c?detect=1 -> scan the bus for devices.
+// The pins are kept in NVS because a second bus may be wired to D6/D7.
+static esp_err_t i2c_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  char query[96] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char v[8] = {0};
+    if (httpd_query_key_value(query, "sda", v, sizeof(v)) == ESP_OK) g_i2cSda = atoi(v);
+    if (httpd_query_key_value(query, "scl", v, sizeof(v)) == ESP_OK) g_i2cScl = atoi(v);
+    if (httpd_query_key_value(query, "save", v, sizeof(v)) == ESP_OK) saveHardwareConfig();
+  }
+
+  String j = "{\"sda\":" + String(g_i2cSda) + ",\"scl\":" + String(g_i2cScl) + ",\"found\":[";
+  int written = 0;
+
+  Wire.begin(g_i2cSda, g_i2cScl, 100000);
+  delay(5);
+  for (uint8_t addr = 1; addr < 127; ++addr) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      if (written) j += ",";
+      j += "{\"addr\":" + String(addr);
+      j += ",\"hex\":\"0x";
+      char hex[5];
+      snprintf(hex, sizeof(hex), "%02X", addr);
+      j += hex;
+      j += "\",\"hint\":\"";
+
+      // A few common parts, so the list says something useful.
+      const char *hint = "unknown device";
+      switch (addr) {
+        case 0x3C: case 0x3D: hint = "OLED or LCD display (SSD1306, SH1106)"; break;
+        case 0x27: case 0x3F: hint = "port expander (PCF8574)"; break;
+        case 0x20: case 0x21: case 0x22: hint = "port expander (MCP23017)"; break;
+        case 0x23: hint = "light sensor (BH1750)"; break;
+        case 0x29: hint = "light sensor (TSL2591)"; break;
+        case 0x40: case 0x41: case 0x44: hint = "INA219 power monitor"; break;
+        case 0x48: case 0x49: hint = "ADC (ADS1115)"; break;
+        case 0x50: case 0x57: case 0x51: hint = "EEPROM (AT24Cxx)"; break;
+        case 0x68: hint = "MPU6050 motion sensor or DS1307 clock"; break;
+        case 0x69: hint = "motion sensor (MPU6050 alt address)"; break;
+        case 0x76: case 0x77: hint = "BME280 or BMP280 (pressure, humidity)"; break;
+        case 0x6B: hint = "accelerometer (QMI8658)"; break;
+        default: break;
+      }
+      j += hint;
+      j += "\"}";
+      written++;
+    }
+  }
+  Wire.end();
+  j += "]";
+
+  // Put the I2C pins back to a safe idle state: the button poller must not see
+  // the pull-ups of the bus as a pressed button.
+  pinMode(g_i2cSda, INPUT);
+  pinMode(g_i2cScl, INPUT);
+
+  j += ",\"count\":" + String(written) + "}";
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, j.c_str(), j.length());
+}
+
+// ---------------------------------------------------------------------------
+// Hardware page.
+// ---------------------------------------------------------------------------
+static esp_err_t hardware_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Hardware", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <h2>Battery</h2>
+    <p class="sub">The XIAO ESP32-S3 has no battery-sense pin. Add two equal resistors: BAT+ to D0, and D0 to GND. Set the ratio to 2 for equal resistors.</p>
+    <div class="stats">
+      <div><b id="batPct">--</b><span>Charge</span></div>
+      <div><b id="batMv">--</b><span>Battery mV</span></div>
+      <div><b id="batState">--</b><span>State</span></div>
+      <div><b id="batPinShown">--</b><span>Pin</span></div>
+    </div>
+    <div class="bar-buttons">
+      <button class="primary" onclick="readPower()" title="Measure the battery now">Measure</button>
+    </div>
+    <div class="grid2">
+      <div><label for="batPin">Sense pin</label>
+        <select id="batPin" title="Which pin the divider middle is soldered to">
+          <option value="1">D0 / GPIO1</option><option value="2">D1 / GPIO2</option>
+          <option value="3">D2 / GPIO3</option><option value="4">D3 / GPIO4</option>
+        </select></div>
+      <div><label for="batRatio">Divider ratio</label>
+        <input id="batRatio" type="number" step="0.1" min="1" max="5" value="2.0" title="Battery volts divided by pin volts"></div>
+    </div>
+    <div class="bar-buttons"><button onclick="savePower()" title="Save the divider pin and ratio">Save battery settings</button></div>
+  </section>
+  <section class="panel">
+    <h2>Buttons and touch pads</h2>
+    <p class="sub">Press "Find a press", then press the button within 4 seconds. The pin that moves is the one connected.</p>
+    <div class="bar-buttons"><button class="primary" onclick="findPress()" title="Watch the free pins for 4 seconds">Find a press</button></div>
+    <div class="list" id="pinList" style="margin-top:10px"></div>
+  </section>
+  <section class="panel">
+    <h2>I2C bus</h2>
+    <p class="sub">Finds devices on the bus so you know what is connected. D4 and D5 are the usual pins.</p>
+    <div class="bar-buttons"><button onclick="scanI2c()" title="Look for devices on the I2C bus">Scan I2C</button></div>
+    <div class="list" id="i2cList" style="margin-top:10px"></div>
+  </section>
+  <div id="msg" role="status" aria-live="polite"></div>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  const ACTIONS = [["none","Not used"],["photo","Take a picture"],["video","Start or stop recording"],["audio","Record 10 s of sound"]];
+
+  window.readPower = async function(){
+    try{
+      const j = await (await XC.api("/power")).json();
+      XC.$("batPct").textContent = j.present ? j.percent + "%" : "--";
+      XC.$("batMv").textContent = j.present ? j.mv : "--";
+      XC.$("batState").textContent = j.present ? (j.percent > 20 ? "OK" : "Low") : "No monitor";
+      XC.$("batPinShown").textContent = "D" + (j.pin - 1);
+      XC.$("batPin").value = String(j.pin);
+      XC.$("batRatio").value = j.ratio;
+      XC.msg(j.present ? "Battery " + j.percent + "% at " + j.mv + " mV."
+            : "No divider found on that pin. Check the wiring, or the pin choice.", j.present ? "ok" : "warn");
+    }catch(e){ XC.msg("Battery read failed. " + e.message, "err"); }
+  };
+
+  window.savePower = async function(){
+    const pin = XC.$("batPin").value, ratio = XC.$("batRatio").value;
+    try{
+      await XC.api("/power?pin=" + pin + "&ratio=" + ratio, {method: "POST"});
+      XC.msg("Battery settings saved.", "ok");
+      readPower();
+    }catch(e){ XC.msg("Save failed. " + e.message, "err"); }
+  };
+
+  const renderPins = function(j){
+    const list = XC.$("pinList");
+    list.innerHTML = j.pins.map(function(p){
+      const chosen = ACTIONS.map(function(a){
+        return '<option value="' + a[0] + '"' + (a[0] === p.action ? " selected" : "") + '>' + a[1] + '</option>';
+      }).join("");
+      return '<div class="row"><span>' + p.label + ' <span class="sub" style="margin:0">GPIO' + p.gpio +
+             (p.moved ? ' · moved' : '') + (p.touch ? ' · touch' : '') + '</span></span>' +
+             '<select onchange="mapPin(' + p.gpio + ', this.value)" title="What this pin does when pressed">' +
+             chosen + '</select></div>';
+    }).join("");
+  };
+
+  window.loadPins = async function(){
+    try{
+      const j = await (await XC.api("/inputs")).json();
+      renderPins(j);
+    }catch(e){ XC.msg("Read of the pins failed. " + e.message, "err"); }
+  };
+
+  window.findPress = async function(){
+    XC.msg("Press the button or the touch pad now…");
+    try{
+      const j = await (await XC.api("/inputs?detect=4000")).json();
+      renderPins(j);
+      const hits = j.pins.filter(function(p){ return p.moved; });
+      if (!hits.length) XC.msg("No pin moved. Check the wiring, and use a pin to GND or a touch pad.", "warn");
+      else XC.msg("Pin " + hits.map(function(p){ return p.label; }).join(", ") + " moved. Choose what it does.", "ok");
+    }catch(e){ XC.msg("Detect failed. " + e.message, "err"); }
+  };
+
+  window.mapPin = async function(pin, action){
+    try{
+      await XC.api("/inputmap?pin=" + pin + "&action=" + action, {method: "POST"});
+      XC.msg("GPIO" + pin + " now does: " + action + ".", "ok");
+    }catch(e){ XC.msg("Save failed. " + e.message, "err"); }
+  };
+
+  window.scanI2c = async function(){
+    const out = XC.$("i2cList");
+    out.innerHTML = '<div class="row"><span>Scanning…</span></div>';
+    try{
+      const j = await (await XC.api("/i2c?detect=1")).json();
+      if (!j.count) out.innerHTML = '<div class="row"><span>No devices found on SDA GPIO' + j.sda + ' / SCL GPIO' + j.scl + '.</span></div>';
+      else out.innerHTML = j.found.map(function(d){
+        return '<div class="row"><span>' + d.hex + '<br><span class="sub" style="margin:0">' + d.hint + '</span></span></div>';
+      }).join("");
+      XC.msg(j.count + " I2C device(s) found.", j.count ? "ok" : "warn");
+    }catch(e){ out.innerHTML = '<div class="row"><span>Scan failed.</span></div>'; XC.msg("I2C scan failed. " + e.message, "err"); }
+  };
+
+  readPower();
+  loadPins();
+})();
+</script>
+)html");
+
+  return pageEnd(req, NULL);
+}
+
+// Press a configured button or touch pad. Called from loop() every few tens of
+// milliseconds; the actions themselves are queued so the poller never blocks.
+static void pollHardwareButtons() {
+  static uint32_t lastPress[50] = {0};
+
+  for (int i = 0; i < HARDWARE_PIN_COUNT; ++i) {
+    const uint8_t pin = HARDWARE_PINS[i].gpio;
+    const uint8_t action = g_btnAction[pin];
+    if (action == BTN_NONE) continue;
+
+    // The I2C bus owns D4/D5 while a scan or a device is in use.
+    if (pin == (uint8_t)g_i2cSda || pin == (uint8_t)g_i2cScl) continue;
+
+    pinMode(pin, INPUT_PULLUP);
+    delay(1);
+    bool pressed = (digitalRead(pin) == LOW);
+    if (!pressed && HARDWARE_PINS[i].touchCapable) {
+      const int t = touchRead(pin);
+      pressed = (t > 0 && t < 30);   // a finger pulls the reading down
+    }
+    if (!pressed) continue;
+
+    const uint32_t now = millis();
+    if ((uint32_t)(now - lastPress[pin]) < 700) continue;   // debounce and hold-off
+    lastPress[pin] = now;
+
+    switch (action) {
+      case BTN_PHOTO:
+        g_btnPhotoWanted = true;
+        Serial.printf("[btn] GPIO%u -> photo\n", pin);
+        break;
+      case BTN_VIDEO:
+        g_recordingEnabled = !g_recordingEnabled;
+        Serial.printf("[btn] GPIO%u -> recording %s\n", pin, g_recordingEnabled ? "on" : "off");
+        break;
+      case BTN_AUDIO:
+        if (!g_audioBusy) g_btnAudioWanted = true;
+        Serial.printf("[btn] GPIO%u -> audio\n", pin);
+        break;
+      default: break;
+    }
+  }
+}
+
+// Run the actions that a button queued. Called from loop(): the camera grab is
+// short, and the sound recording runs in its own task so the poller and the
+// web server are not held for ten seconds.
+static void buttonAudioTask(void *arg) {
+  (void)arg;
+  const int secs = 10;
+  const size_t want = (size_t)secs * AUDIO_SAMPLE_RATE * (AUDIO_BITS / 8);
+
+  uint8_t *buf = (uint8_t *)ps_malloc(want);
+  if (!buf) { vTaskDelete(NULL); return; }
+
+  g_audioBusy = true;
+  size_t got = 0;
+  const bool ok = ensureMic() && recordPcm(buf, want, &got);
+  g_audioBusy = false;
+
+  if (ok && got && g_sdAvailable && g_currentClipDir[0]) {
+    uint8_t header[AUDIO_HEADER_SIZE];
+    makeWavHeader(header, (uint32_t)got);
+    char path[64];
+    snprintf(path, sizeof(path), "%s/audio_%06lu.wav",
+             g_currentClipDir, (unsigned long)g_audioCounter++);
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+      File f = SD.open(path, FILE_WRITE);
+      if (f) { f.write(header, AUDIO_HEADER_SIZE); f.write(buf, got); f.close(); }
+      xSemaphoreGive(g_sd_mutex);
+    }
+    Serial.printf("[btn] audio saved %s (%u bytes)\n", path, (unsigned)got);
+  }
+  free(buf);
+  vTaskDelete(NULL);
+}
+
+static void serviceHardwareRequests() {
+  if (g_btnPhotoWanted) {
+    g_btnPhotoWanted = false;
+    if (g_sdAvailable && xSemaphoreTake(g_cam_mutex, portMAX_DELAY) == pdTRUE) {
+      camera_fb_t *fb = esp_camera_fb_get();
+      if (fb) {
+        saveCurrentFrameAsJpg(fb);
+        esp_camera_fb_return(fb);
+      }
+      xSemaphoreGive(g_cam_mutex);
+    }
+  }
+  if (g_btnAudioWanted) {
+    g_btnAudioWanted = false;
+    if (!g_audioBusy) xTaskCreate(buttonAudioTask, "btn_audio", 4096, NULL, 1, NULL);
+  }
+}
+// ---------------------------------------------------------------------------
 // Wi-Fi: network, login, HTTPS certificate. /setup is an alias of this page.
 // ---------------------------------------------------------------------------
 static esp_err_t wifi_handler(httpd_req_t *req) {
@@ -2347,11 +2925,22 @@ static esp_err_t status_handler(httpd_req_t *req) {
   char json[512];
   bool prot = isClipProtected(g_currentClipDir);
 
+  // Battery: the ADC read takes about 30 ms, so cache it for 5 s. A phone app
+  // polls /status every couple of seconds and must not pay for it each time.
+  static uint32_t s_batMv = 0, s_batAt = 0;
+  static uint8_t  s_batPct = 0;
+  static bool     s_batOk = false;
+  if ((uint32_t)(millis() - s_batAt) > 5000) {
+    s_batOk  = readBattery(&s_batMv, &s_batPct);
+    s_batAt  = millis();
+  }
+
   snprintf(json, sizeof(json),
            "{\"recording\":%s,\"motionEnabled\":%s,\"motionUntil\":%lu,"
            "\"clipIndex\":%u,\"clipDir\":\"%s\",\"protected\":%s,\"frames\":%lu,\"maxClips\":%u,\"motionThreshold\":%lu,\"sdAvailable\":%s,"
            "\"hostname\":\"xiaocam.local\",\"bleEnabled\":%s,\"https\":%s,"
-           "\"apMode\":%s,\"rssi\":%d,\"ip\":\"%s\"}",
+           "\"apMode\":%s,\"rssi\":%d,\"battery\":%u,\"batteryMv\":%lu,\"power\":%s,"
+           "\"ip\":\"%s\"}",
            g_recordingEnabled ? "true" : "false",
            g_motionEnabled ? "true" : "false",
            (unsigned long)g_motionActiveUntil,
@@ -2366,6 +2955,9 @@ static esp_err_t status_handler(httpd_req_t *req) {
            g_httpsActive ? "true" : "false",
            g_apMode ? "true" : "false",
            g_apMode ? 0 : WiFi.RSSI(),
+           (unsigned)s_batPct,
+           (unsigned long)s_batMv,
+           s_batOk ? "true" : "false",
            g_apMode ? WiFi.softAPIP().toString().c_str() : WiFi.localIP().toString().c_str());
 
   httpd_resp_set_type(req, "application/json");
@@ -3335,6 +3927,7 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/still",     .method=HTTP_GET, .handler=still_handler,     .user_ctx=NULL },
     { .uri="/sound",     .method=HTTP_GET, .handler=sound_handler,     .user_ctx=NULL },
     { .uri="/tools",     .method=HTTP_GET, .handler=tools_handler,     .user_ctx=NULL },
+    { .uri="/hardware",  .method=HTTP_GET, .handler=hardware_handler,  .user_ctx=NULL },
     { .uri="/wifi",      .method=HTTP_GET, .handler=wifi_handler,      .user_ctx=NULL },
     { .uri="/bluetooth", .method=HTTP_GET, .handler=bluetooth_handler, .user_ctx=NULL },
     { .uri="/clips",     .method=HTTP_GET, .handler=clips_handler,     .user_ctx=NULL },
@@ -3360,6 +3953,12 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/audio",     .method=HTTP_GET, .handler=audio_handler,     .user_ctx=NULL },
     { .uri="/blescan",   .method=HTTP_GET, .handler=blescan_handler,   .user_ctx=NULL },
     { .uri="/hid",       .method=HTTP_POST, .handler=hid_handler,      .user_ctx=NULL },
+    // Battery divider, button map and I2C bus.
+    { .uri="/power",     .method=HTTP_GET,  .handler=power_handler,    .user_ctx=NULL },
+    { .uri="/power",     .method=HTTP_POST, .handler=power_handler,    .user_ctx=NULL },
+    { .uri="/inputs",    .method=HTTP_GET,  .handler=inputs_handler,   .user_ctx=NULL },
+    { .uri="/inputmap",  .method=HTTP_POST, .handler=inputmap_handler, .user_ctx=NULL },
+    { .uri="/i2c",       .method=HTTP_GET,  .handler=i2c_handler,      .user_ctx=NULL },
   };
 
   const size_t count = sizeof(uris) / sizeof(uris[0]);
@@ -3625,6 +4224,11 @@ void setup() {
   // Load camera settings from NVS (applied to hardware on boot)
   applyCameraSettingsFromNVS();
 
+  // Hardware extras: battery divider pin, button map and I2C pins.
+  loadHardwareConfig();
+  analogReadResolution(12);
+  analogSetPinAttenuation(g_batPin, ADC_11db);   // 0-3.1 V at the ADC pin
+
   // ---- Then try to join the saved network, without blocking the AP/UI ----
   if (haveCreds) {
     xTaskCreate(staConnectTask, "sta_join", 4096, NULL, 1, NULL);
@@ -3789,6 +4393,11 @@ void loop() {
                   (unsigned)ESP.getFreeHeap(),
                   (unsigned long)g_frameCounter);
   }
+
+  // Buttons and touch pads: poll often enough to feel instant, and run any
+  // action that was queued. Both calls are cheap when nothing is mapped.
+  pollHardwareButtons();
+  serviceHardwareRequests();
 
   // Motion check — only relevant when recording to SD; without an SD card,
   // skip sensor reconfiguration so the live stream remains stable.
