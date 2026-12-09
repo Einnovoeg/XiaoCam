@@ -330,10 +330,10 @@ MIT. See [LICENSE](LICENSE).
 
 ---
 
-## Phone app (Android)
+## Phone app (Flutter)
 
-The `android/` folder holds a native Android app. It is a debug build for now;
-there is no Play Store listing.
+The `app/` folder is a Flutter app. One code base, so the same app runs on
+Android and on iPhone. It is a debug build for now; there is no store listing.
 
 **What it does**
 
@@ -343,39 +343,37 @@ there is no Play Store listing.
 - Saves 10 seconds of sound to the phone (`/audio`)
 - Downloads the current clip as one `.tar` (`/download`)
 - Starts and stops recording
-- Finds the camera over Bluetooth, sends the Wi-Fi name and password, and waits
-  for the address (service `0xA0A0`, characteristics `0xA0A5`, `0xA0A6`,
+- Finds the camera over Bluetooth, sends the Wi-Fi name and password, and
+  waits for the address (service `0xA0A0`, characteristics `0xA0A5`, `0xA0A6`,
   `0xA0A7`)
 
 **Build it**
 
 ```
-cd android
-./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+cd app
+flutter pub get
+flutter build apk --debug
+adb install -r build/app/outputs/flutter-apk/app-debug.apk
 ```
 
-The Gradle wrapper is included. You do not need Gradle on the machine.
-Set `sdk.dir` in `android/local.properties` if the Android SDK is not in the
-default place.
+Targets Android 16 (API 36) and newer, built against API 37. The minimum is
+Android 8 (API 26). For iPhone, open `app/` in Xcode from a Mac with Flutter
+installed.
 
 **Where files go**
 
-Android 10 and newer: Pictures/XiaoCam for stills, Music/XiaoCam for sound.
-Android 8 and 9: Downloads/XiaoCam. If that folder cannot be written, the app
-uses its own app folder and says the full path.
+Android: Pictures/XiaoCam for stills, Music/XiaoCam for sound. Both go through
+MediaStore, so no storage permission is needed and the gallery sees them.
+iPhone support for saving is not written yet.
 
 ### App limits (not done yet)
 
-- **Android only.** There is no iPhone app. The same BLE and HTTP design would
-  port to iOS, and the firmware needs no change for it.
-- **The Bluetooth setup was never tried on a real phone with a real camera.**
-  The code compiles and the screens work, but the pairing and handover path is
-  unproven.
+- **No iPhone build was made or tested.** The Dart code is shared, but the
+  file-saving step is Android-only, and nothing has been run on iOS.
+- **Bluetooth setup was never tried on a real phone with a real camera.** The
+  screens work and the code runs, but the pairing and handover path is unproven.
 - **No video file with sound.** "Download clip" gives a `.tar` of JPEG frames,
-  not an MP4. A real MP4 needs an on-phone encoder step.
+  not an MP4.
 - **No clip browser in the app.** It downloads the current clip only.
-- **No HTTPS in the app.** The app speaks plain HTTP to the camera on the local
-  network. Do not use it across the internet.
-- The app has no settings for image tuning yet; use the camera's web page for
-  that.
+- **No HTTPS in the app.** It speaks plain HTTP on the local network.
+- **No image tuning in the app.** Use the camera's web page for that.
