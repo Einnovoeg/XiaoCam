@@ -29,3 +29,7 @@ android/
 *.elf
 *.map
 firmware*.bak
+
+# Reference sketches kept locally, not part of this project
+CameraWebServer/
+xiao-camera-mic-demo/
