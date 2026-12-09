@@ -341,7 +341,7 @@ Android and on iPhone. It is a debug build for now; there is no store listing.
 - Shows battery percentage, recording state and SD card state
 - Saves a still to the phone (`/capture`)
 - Saves 10 seconds of sound to the phone (`/audio`)
-- Downloads the current clip as one `.tar` (`/download`)
+- Builds a real MP4 video with sound from the live stream and puts it in the gallery
 - Starts and stops recording
 - Finds the camera over Bluetooth, sends the Wi-Fi name and password, and
   waits for the address (service `0xA0A0`, characteristics `0xA0A5`, `0xA0A6`,
@@ -362,9 +362,10 @@ installed.
 
 **Where files go**
 
-Android: Pictures/XiaoCam for stills, Music/XiaoCam for sound. Both go through
-MediaStore, so no storage permission is needed and the gallery sees them.
-iPhone support for saving is not written yet.
+Android: Pictures/XiaoCam for stills, Music/XiaoCam for sound, and
+Movies/XiaoCam for video. All three go through MediaStore, so no storage
+permission is needed and the gallery sees them. iPhone support for saving is
+not written yet.
 
 ### App limits (not done yet)
 
@@ -372,8 +373,13 @@ iPhone support for saving is not written yet.
   file-saving step is Android-only, and nothing has been run on iOS.
 - **Bluetooth setup was never tried on a real phone with a real camera.** The
   screens work and the code runs, but the pairing and handover path is unproven.
-- **No video file with sound.** "Download clip" gives a `.tar` of JPEG frames,
-  not an MP4.
-- **No clip browser in the app.** It downloads the current clip only.
+- **The video is made on the phone.** The app records about ten seconds of
+  the live stream, encodes the pictures as H.264 and the sound as AAC, and joins
+  them into one MP4. The picture rate follows the stream, so a slow stream gives
+  a choppy video. Nothing is recorded on the camera for this.
+- **Picture and sound start at slightly different moments.** They are fetched as
+  two separate downloads, so they can be up to about a second apart.
+- **No clip browser in the app.** It records a new short video; it cannot
+  list or play what the camera has on its SD card.
 - **No HTTPS in the app.** It speaks plain HTTP on the local network.
 - **No image tuning in the app.** Use the camera's web page for that.

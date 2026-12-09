@@ -199,6 +199,24 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
     }
   }
 
+  ///
+  /// Asks the phone to build a real MP4: the camera's pictures become H.264,
+  /// its sound becomes AAC, and both are joined and put in the gallery.
+  /// The work happens in native code, because Dart cannot encode video.
+  Future<void> _recordVideo() async {
+    await _saveSettings();
+    await _useWifi();
+    _say('Recording 10 seconds of video…');
+    final where = await _saveChannel.invokeMethod<String>('recordClip', {
+      'base': _api.base,
+      'user': _user.text,
+      'pass': _pass.text,
+      'seconds': 10,
+      'name': 'xiaocam_$_stamp.mp4',
+    });
+    _say('Saved ${where ?? 'the video'}');
+  }
+
   Future<void> _toggleStream() async {
     if (_streaming) {
       await _stream.stop();
@@ -386,16 +404,10 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
           children: [
             Expanded(
               child: Tooltip(
-                message: 'Download the current clip as a .tar of frames',
+                message: 'Record 10 seconds of video with sound into the gallery',
                 child: OutlinedButton(
-                  onPressed: _busy
-                      ? null
-                      : () => _run(() async {
-                            _say('Downloading the current clip…');
-                            final bytes = await _api.clip();
-                            await _saveBytes(bytes, 'xiaocam_$_stamp.tar', 'application/x-tar');
-                          }),
-                  child: const Text('Download clip'),
+                  onPressed: _busy ? null : () => _run(_recordVideo),
+                  child: const Text('Save video'),
                 ),
               ),
             ),
@@ -420,7 +432,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
         ),
         const SizedBox(height: 12),
         const Text(
-          'Pictures go to Pictures/XiaoCam, sound to Music/XiaoCam, and a clip downloads as a .tar of frames.',
+          'Pictures go to Pictures/XiaoCam, sound to Music/XiaoCam, and a video with sound goes to Movies/XiaoCam.',
           style: TextStyle(color: dim, fontSize: 11),
         ),
       ],

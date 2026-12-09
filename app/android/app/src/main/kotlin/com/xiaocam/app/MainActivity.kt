@@ -1,5 +1,6 @@
 package com.xiaocam.app
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
@@ -71,12 +72,53 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
         private const val LOCAL_NETWORK_REQUEST = 4321
+        private const val STORAGE_REQUEST = 4322
     }
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         MethodChannel(engine.dartExecutor.binaryMessenger, "xiaocam/save")
             .setMethodCallHandler { call, result ->
+                if (call.method == "recordClip") {
+                    val base = call.argument<String>("base") ?: ""
+                    val user = call.argument<String>("user") ?: ""
+                    val pass = call.argument<String>("pass") ?: ""
+                    val seconds = call.argument<Int>("seconds") ?: 10
+                    val name = call.argument<String>("name") ?: "xiaocam.mp4"
+                    if (base.isEmpty()) {
+                        result.error("record_failed", "Type the camera address first", null)
+                        return@setMethodCallHandler
+                    }
+                    // Android 8 and 9 need the storage permission to write to Movies.
+                    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+                        checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        requestPermissions(
+                            arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                            STORAGE_REQUEST,
+                        )
+                        result.error("record_failed", "Allow storage, then tap Save video again.", null)
+                        return@setMethodCallHandler
+                    }
+                    // Encoding takes seconds, so it runs off the UI thread.
+                    Thread {
+                        try {
+                            val where = ClipRecorder(applicationContext)
+                                .record(base, user, pass, seconds, name)
+                            runOnUiThread { result.success(where) }
+                        } catch (t: Throwable) {
+                            runOnUiThread {
+                                result.error(
+                                    "record_failed",
+                                    t.message ?: "Could not build the video",
+                                    null,
+                                )
+                            }
+                        }
+                    }.start()
+                    return@setMethodCallHandler
+                }
                 if (call.method == "scanWifi") {
                     try {
                         result.success(scanWifi())

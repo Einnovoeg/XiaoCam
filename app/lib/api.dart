@@ -88,9 +88,6 @@ class CameraApi {
   Future<Uint8List> audio([int seconds = 10]) =>
       _bytes('/audio', 'seconds=$seconds&save=0');
 
-  /// The current clip as one TAR of JPEG frames.
-  Future<Uint8List> clip() => _bytes('/download', 'clip=current');
-
   Future<Uint8List> _bytes(String path, String query) async {
     final r = await http
         .get(_uri(path, query), headers: _headers)
