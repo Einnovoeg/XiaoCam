@@ -16,6 +16,16 @@
 // GPIO41 (data) and GPIO42 (clock).
 #include <driver/i2s_pdm.h>
 #include <driver/i2s_common.h>
+// Native USB keyboard for the Tools page. Built only when the USB port is a
+// real USB device (see build_flags in platformio.ini).
+#ifdef ARDUINO_USB_MODE
+#if ARDUINO_USB_MODE
+#define XIAO_HAS_USB_HID 1
+#include <USB.h>
+#include <USBHIDKeyboard.h>
+static USBHIDKeyboard UsbKeyboard;
+#endif
+#endif
 // NVS preference keys for per-device credentials
 #define NVS_AUTH_USERNAME "auth_username"
 #define NVS_AUTH_PASSWORD "auth_password"
@@ -439,8 +449,8 @@ static bool           g_httpsActive = false;  // true when port 443 is listening
 static void saveAppSettingsToNVS();
 
 // Number of URI handlers we register (keep in sync with registerHandlers()).
-// 10 pages plus 14 API entries (the settings API takes two verbs).
-#define XIAOCAM_URI_COUNT 24
+// 11 pages plus 16 API entries (the settings API takes two verbs).
+#define XIAOCAM_URI_COUNT 27
 
 // Set to true once an SD card mounts successfully. When false, the camera
 // and web UI still work; recording/motion are skipped and the /clips and
@@ -932,7 +942,7 @@ static bool motionCheckAndUpdate(uint32_t nowMs) {
 // =========================
 // The UI is a small site, not one long page: a home screen with tiles, and one
 // page per job (live view, camera settings, image tuning, capture, audio,
-// Wi-Fi, Bluetooth, clips). Every page shares the CSS and the small helper script
+// tools, Wi-Fi, Bluetooth, clips). Every page shares the CSS and the small helper script
 // below, and every page except the home screen has a back arrow to "/".
 //
 // Pages are sent in chunks so the whole document never has to sit in one
@@ -1104,6 +1114,7 @@ static const char PAGE_FOOT[] PROGMEM = R"rawliteral(
   <a href="/live" title="Live view">Live</a>
   <a href="/clips" title="Clips on the SD card">Clips</a>
   <a href="/sound" title="Record sound">Audio</a>
+  <a href="/tools" title="Scans, PIN check, USB keyboard">Tools</a>
   <a href="/wifi" title="Wi-Fi and login">Wi-Fi</a>
   <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
 </nav>
@@ -1183,6 +1194,9 @@ static esp_err_t index_handler(httpd_req_t *req) {
       <a class="tile" href="/sound" title="Record sound only, no picture">
         <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3M8 21h8"/></svg>
         <b>Audio</b><em>Record sound only</em></a>
+      <a class="tile" href="/tools" title="Wi-Fi scan, Bluetooth scan, PIN check, USB keyboard">
+        <svg viewBox="0 0 24 24"><path d="M14.5 5.5a3.5 3.5 0 014.9 4.9L8 21.8 3 22l.2-5L14.5 5.5z"/><path d="M13 7l4 4"/></svg>
+        <b>Tools</b><em>Scans, PIN check, typing</em></a>
       <a class="tile" href="/wifi" title="Join a network and set the login">
         <svg viewBox="0 0 24 24"><path d="M4 9a13 13 0 0116 0M7 13a9 9 0 0110 0M10 17a4 4 0 014 0"/><circle cx="12" cy="20" r="1"/></svg>
         <b>Wi-Fi</b><em>Network, login, HTTPS</em></a>
@@ -1814,6 +1828,296 @@ static esp_err_t sound_handler(httpd_req_t *req) {
     }finally{
       btn.disabled = false;
     }
+  };
+})();
+</script>
+)html");
+
+  return pageEnd(req, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Tools: Wi-Fi scan, Bluetooth scan, PIN check and USB keystrokes.
+// ---------------------------------------------------------------------------
+// The Tools page is a separate screen for bench work: it lists nearby Wi-Fi
+// networks and Bluetooth Low Energy devices, rates a PIN, and can type text
+// into a computer over the USB cable (the ESP32-S3 has a native USB port and
+// can present itself as a keyboard).
+//
+// Nothing here attacks another device. The Wi-Fi and Bluetooth lists are plain
+// scans of what is in the air, and the PIN check runs in the browser on a PIN
+// that you type in. The keyboard output goes only to the computer this board
+// is plugged into.
+
+// GET /blescan?seconds=N -> JSON list of nearby BLE advertisers.
+// Scanning runs while the camera advertises, so the phone app can still find
+// it. One scan at a time; the handler blocks for the scan length.
+static esp_err_t blescan_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  if (!g_bleEnabled) {
+    // A clear message beats an empty list: the radio is off by a setting.
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "application/json");
+    const char *msg = "{\"error\":\"Bluetooth is off. Turn it on in Settings, then reboot.\"}";
+    return httpd_resp_send(req, msg, strlen(msg));
+  }
+
+  int seconds = 6;
+  char query[64] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char v[12] = {0};
+    if (httpd_query_key_value(query, "seconds", v, sizeof(v)) == ESP_OK) seconds = atoi(v);
+  }
+  if (seconds < 2) seconds = 2;
+  if (seconds > 10) seconds = 10;
+
+  BLEScan *scan = BLEDevice::getScan();
+  if (!scan) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Bluetooth scan unavailable");
+    return ESP_FAIL;
+  }
+
+  // Active scan asks every device for its name; passive would be quieter but
+  // most phones would show up without a name.
+  scan->setActiveScan(true);
+  scan->setInterval(100);
+  scan->setWindow(99);
+
+  BLEScanResults *found = scan->start((uint32_t)seconds, /*is_continue=*/false);
+  const int seen = found ? found->getCount() : 0;
+
+  String json = "[";
+  int written = 0;
+  for (int i = 0; i < seen && written < 30; ++i) {
+    BLEAdvertisedDevice dev = found->getDevice(i);
+
+    String name = dev.getName().c_str();
+    if (name.length() == 0) name = "(no name)";
+    name.replace("\\", "\\\\");
+    name.replace("\"", "\\\"");
+
+    if (written) json += ",";
+    json += "{\"name\":\"" + name + "\"";
+    json += ",\"addr\":\"" + String(dev.getAddress().toString().c_str()) + "\"";
+    json += ",\"rssi\":" + String(dev.getRSSI());
+    json += "}";
+    written++;
+  }
+  json += "]";
+
+  scan->clearResults();   // release the scan buffer before the next request
+
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, json.c_str(), json.length());
+}
+
+#ifdef XIAO_HAS_USB_HID
+// Bring the USB port up as a keyboard plus the usual serial port. The web UI
+// keeps working over Wi-Fi; the USB cable only carries keystrokes.
+static bool ensureUsbHid() {
+  static bool started = false;
+  if (started) return true;
+  USB.begin();
+  UsbKeyboard.begin();
+  started = true;
+  Serial.println("[hid] USB keyboard ready");
+  return true;
+}
+#endif
+
+// POST /hid?enter=1  with the text in the request body.
+// Sends the text to the computer the board is plugged into. Plain US layout.
+static esp_err_t hid_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+#ifdef XIAO_HAS_USB_HID
+  if (req->content_len > 512) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Text too long (512 bytes max)");
+    return ESP_FAIL;
+  }
+
+  static char body[520];
+  int received = 0;
+  while (received < (int)req->content_len) {
+    const int r = httpd_req_recv(req, body + received, req->content_len - received);
+    if (r <= 0) {
+      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body read failed");
+      return ESP_FAIL;
+    }
+    received += r;
+  }
+  body[received] = '\0';
+
+  bool pressEnter = false;
+  char query[48] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char v[12] = {0};
+    if (httpd_query_key_value(query, "enter", v, sizeof(v)) == ESP_OK) pressEnter = (atoi(v) != 0);
+  }
+
+  ensureUsbHid();
+  delay(150);   // let the host enumerate the new device
+
+  for (int i = 0; i < received; ++i) {
+    const char c = body[i];
+    if (c == '\n') UsbKeyboard.write(KEY_RETURN);
+    else          UsbKeyboard.write((uint8_t)c);
+    delay(8);   // a small gap stops fast hosts from dropping characters
+  }
+  if (pressEnter) {
+    UsbKeyboard.write(KEY_RETURN);
+    delay(8);
+  }
+
+  httpd_resp_set_type(req, "application/json");
+  String j = "{\"sent\":" + String(received) + ",\"enter\":" + String(pressEnter ? 1 : 0) + "}";
+  return httpd_resp_send(req, j.c_str(), j.length());
+#else
+  httpd_resp_send_err(req, HTTPD_501_METHOD_NOT_IMPLEMENTED, "USB keyboard is not built in");
+  return ESP_FAIL;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Tools page.
+// ---------------------------------------------------------------------------
+static esp_err_t tools_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Tools", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <h2>Wi-Fi networks</h2>
+    <p class="sub">A plain scan of what is in the air near the camera. Nothing connects.</p>
+    <div class="bar-buttons"><button class="primary" id="btnWifi" onclick="scanWifi()" title="Look for Wi-Fi networks nearby">Scan Wi-Fi</button></div>
+    <div class="list" id="wifiList" style="margin-top:10px"></div>
+  </section>
+  <section class="panel">
+    <h2>Bluetooth devices</h2>
+    <p class="sub">Nearby Bluetooth Low Energy devices. The scan runs for up to 10 seconds.</p>
+    <div class="bar-buttons"><button id="btnBle" onclick="scanBle()" title="Look for Bluetooth devices nearby">Scan Bluetooth</button></div>
+    <div class="list" id="bleList" style="margin-top:10px"></div>
+  </section>
+  <section class="panel">
+    <h2>PIN check</h2>
+    <p class="sub">How easy is a 4 to 8 digit PIN to guess? This runs here in the page. Nothing is sent to the camera.</p>
+    <label for="pin">PIN</label>
+    <input id="pin" type="text" inputmode="numeric" maxlength="8" placeholder="1234" autocomplete="off" title="Type the PIN you want to check">
+    <div class="bar-buttons"><button onclick="checkPin()" title="Rate this PIN">Check</button></div>
+    <div id="pinMsg" role="status" aria-live="polite"></div>
+  </section>
+  <section class="panel">
+    <h2>Type on this computer</h2>
+    <p class="sub">Plug the camera into a computer with a USB data cable. The board then types as a keyboard. The web page keeps working over Wi-Fi. Use a US keyboard layout. Test in a text editor first.</p>
+    <label for="keys">Text to type</label>
+    <textarea id="keys" rows="3" placeholder="Hello from XiaoCam" spellcheck="false" title="The text the computer receives"></textarea>
+    <div class="bar-buttons">
+      <button class="primary" onclick="sendKeys(true)" title="Type this text and press Enter">Type and Enter</button>
+      <button onclick="sendKeys(false)" title="Type this text without Enter">Type only</button>
+    </div>
+  </section>
+  <div id="msg" role="status" aria-live="polite"></div>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  const rows = function(list, empty){
+    if (!list) return '<div class="row"><span>' + empty + '</span></div>';
+    return list;
+  };
+  const bar = function(rssi){
+    // -30 dBm is excellent, -90 dBm is the edge of usable.
+    const pct = Math.max(4, Math.min(100, Math.round((rssi + 100) * 1.4)));
+    return '<span style="display:inline-flex;align-items:center;gap:6px"><i style="display:inline-block;width:' +
+           Math.round(pct / 5) + 'px;height:8px;background:var(--amber);border-radius:2px"></i>' + rssi + ' dBm</span>';
+  };
+
+  window.scanWifi = async function(){
+    const btn = XC.$("btnWifi"), out = XC.$("wifiList");
+    btn.disabled = true;
+    out.innerHTML = '<div class="row"><span>Scanning…</span></div>';
+    try{
+      const j = await (await XC.api("/scan")).json();
+      if (!j.length) { out.innerHTML = rows(null, "No networks found."); }
+      else {
+        j.sort(function(a, b){ return b.rssi - a.rssi; });
+        out.innerHTML = j.map(function(n){
+          return '<div class="row"><span>' + n.ssid.replace(/</g, "&lt;") +
+                 (n.lock ? ' 🔒' : '') + '<br><span class="sub" style="margin:0">ch ' + n.ch + '</span></span>' +
+                 bar(n.rssi) + '</div>';
+        }).join("");
+      }
+      XC.msg(j.length + " Wi-Fi network(s) found.", "ok");
+    }catch(e){
+      out.innerHTML = rows(null, "Scan failed.");
+      XC.msg("Wi-Fi scan failed. " + e.message, "err");
+    }finally{ btn.disabled = false; }
+  };
+
+  window.scanBle = async function(){
+    const btn = XC.$("btnBle"), out = XC.$("bleList");
+    btn.disabled = true;
+    out.innerHTML = '<div class="row"><span>Scanning… up to 10 seconds</span></div>';
+    try{
+      const j = await (await XC.api("/blescan?seconds=6")).json();
+      if (j.error) { out.innerHTML = rows(null, j.error); XC.msg(j.error, "err"); return; }
+      if (!j.length) { out.innerHTML = rows(null, "No Bluetooth devices found."); }
+      else {
+        j.sort(function(a, b){ return b.rssi - a.rssi; });
+        out.innerHTML = j.map(function(d){
+          return '<div class="row"><span>' + d.name.replace(/</g, "&lt;") +
+                 '<br><span class="sub" style="margin:0">' + d.addr + '</span></span>' + bar(d.rssi) + '</div>';
+        }).join("");
+      }
+      XC.msg(j.length + " Bluetooth device(s) found.", "ok");
+    }catch(e){
+      out.innerHTML = rows(null, "Scan failed.");
+      XC.msg("Bluetooth scan failed. " + e.message, "err");
+    }finally{ btn.disabled = false; }
+  };
+
+  // Common PINs. A short list is enough: it covers the ones people really use.
+  const COMMON = ["0000","1111","1212","1234","1004","2000","2001","2222","2580","4321",
+                  "4444","5555","5683","6666","6969","7777","8888","9999","1122","1313",
+                  "0852","1478","1590","1999","1998","2020","1010","1230","1235","7778"];
+
+  window.checkPin = function(){
+    const pin = XC.$("pin").value.trim();
+    const out = XC.$("pinMsg");
+    out.className = "";
+    if (!/^[0-9]{4,8}$/.test(pin)) { out.className = "err"; out.textContent = "Use 4 to 8 digits only."; return; }
+    if (COMMON.indexOf(pin) >= 0) {
+      out.className = "err";
+      out.textContent = "Very common PIN. A person can guess this in seconds. Pick another.";
+      return;
+    }
+    const allSame = /^(\d)\1+$/.test(pin);
+    const straight = "0123456789".indexOf(pin) >= 0 || "9876543210".indexOf(pin) >= 0;
+    if (allSame || straight) {
+      out.className = "err";
+      out.textContent = "Pattern PIN (repeated or in order). Easy to guess. Pick another.";
+      return;
+    }
+    if (pin.length < 6) {
+      out.className = "warn";
+      out.textContent = "Not obvious, but 4 or 5 digits is still weak. 6 or more is much safer.";
+      return;
+    }
+    out.className = "ok";
+    out.textContent = "Good. No common pattern. 6 or more digits is much safer than 4.";
+  };
+
+  window.sendKeys = async function(enter){
+    const text = XC.$("keys").value;
+    if (!text) { XC.msg("Type some text first.", "err"); return; }
+    XC.msg("Sending…");
+    try{
+      const r = await XC.api("/hid?enter=" + (enter ? 1 : 0), {method: "POST", body: text,
+        headers: {"Content-Type": "text/plain"}});
+      const j = await r.json();
+      XC.msg("Sent " + j.sent + " character(s) to the computer.", "ok");
+    }catch(e){ XC.msg("Send failed. " + e.message, "err"); }
   };
 })();
 </script>
@@ -3030,6 +3334,7 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/tuning",    .method=HTTP_GET, .handler=tuning_handler,    .user_ctx=NULL },
     { .uri="/still",     .method=HTTP_GET, .handler=still_handler,     .user_ctx=NULL },
     { .uri="/sound",     .method=HTTP_GET, .handler=sound_handler,     .user_ctx=NULL },
+    { .uri="/tools",     .method=HTTP_GET, .handler=tools_handler,     .user_ctx=NULL },
     { .uri="/wifi",      .method=HTTP_GET, .handler=wifi_handler,      .user_ctx=NULL },
     { .uri="/bluetooth", .method=HTTP_GET, .handler=bluetooth_handler, .user_ctx=NULL },
     { .uri="/clips",     .method=HTTP_GET, .handler=clips_handler,     .user_ctx=NULL },
@@ -3053,6 +3358,8 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/setcert",   .method=HTTP_POST, .handler=setcert_handler,  .user_ctx=NULL },
     // Records the microphone and returns a WAV file in the body.
     { .uri="/audio",     .method=HTTP_GET, .handler=audio_handler,     .user_ctx=NULL },
+    { .uri="/blescan",   .method=HTTP_GET, .handler=blescan_handler,   .user_ctx=NULL },
+    { .uri="/hid",       .method=HTTP_POST, .handler=hid_handler,      .user_ctx=NULL },
   };
 
   const size_t count = sizeof(uris) / sizeof(uris[0]);

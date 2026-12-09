@@ -27,6 +27,8 @@ from a phone with no cable and no app.
 - **Saves straight to your phone or computer.** Stills, sound and whole clips
   download to the browser's Downloads folder. An SD card is optional for stills
   and sound.
+- **Tools page.** Wi-Fi scan, Bluetooth scan, a PIN check, and a USB keyboard
+  mode that types text into the computer the board is plugged into.
 - **Detects the fitted camera at boot.** It reads the sensor ID and probes the
   driver for the largest frame size that really works, then offers only those
   sizes in the UI. Swap an OV2640 for an OV3660 or OV5640 and it adapts without
@@ -184,6 +186,7 @@ back arrow to the home screen and the same footer links.
 | `/tuning` | Brightness, contrast, saturation, sharpness, denoise, exposure, gain, effects, white balance, mirror and flip |
 | `/still` | Save one still picture to this device, with or without the SD card |
 | `/sound` | Record sound only: 5, 10, 15 or 30 seconds, to this device or also to the SD card |
+| `/tools` | Wi-Fi scan, Bluetooth scan, PIN check, and typing on a computer over USB |
 | `/wifi` | Join a network, device login, HTTPS certificate |
 | `/bluetooth` | BLE radio, service table, test trigger |
 | `/clips` | Clips on the SD card: free space, frames, download |
@@ -211,6 +214,8 @@ back arrow to the home screen and the same footer links.
 | `/setauth?user=…&pass=…` | POST | Save or clear the device login |
 | `/setcert` | POST | Save a PEM certificate and key, then restart for HTTPS |
 | `/audio?seconds=N&save=0\|1` | GET | Record the microphone (1–30 s) and return a WAV file |
+| `/blescan?seconds=N` | GET | JSON list of nearby Bluetooth devices (2–10 s) |
+| `/hid?enter=0\|1` | POST | Type the request body into the computer over USB |
 | `/control?action=newclip` | GET | Start a new clip (same as the BLE trigger) |
 | `/setup` | GET | Setup page |
 
@@ -259,6 +264,13 @@ This is an honest list. Please read it before you open an issue.
 - **The microphone was not tested on hardware.** The PDM driver (GPIO41 data,
   GPIO42 clock) builds and the page works against a mock, but no recording has
   been made on a real board yet.
+- **The USB keyboard was not tried on a computer.** The board needs a USB data
+  cable (not a charge-only cable), and the text uses a US keyboard layout.
+- **The Bluetooth scan was not tried against real devices.** It compiles and the
+  page works against a mock. A scan pauses nothing else, but long scans will
+  hide the camera from a phone for their length.
+- **The PIN check is advice, not a test.** It rates what you type and lists
+  common PINs. It does not try PINs on any lock or network.
 - No OTA update, no time stamp on frames.
 - Sound and video are separate files; there is no film with sound.
 - One camera per device; no multi-camera view.
