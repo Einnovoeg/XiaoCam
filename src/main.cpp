@@ -190,8 +190,6 @@ static BLECharacteristic* pTriggerChar = nullptr;
   static BLECharacteristic* pInfoChar = nullptr;
 // Wi-Fi handover for the phone app: the app writes the network name and the
 // password over Bluetooth, then reads the IP from the status characteristic.
-static BLECharacteristic* pWifiSsidChar = nullptr;
-static BLECharacteristic* pWifiPassChar = nullptr;
 static BLECharacteristic* pNetChar      = nullptr;
 static String g_bleSsid;   // held between the two writes, then cleared
 
@@ -682,10 +680,8 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     const uint32_t t0 = millis();
     while (millis() - t0 < 8000) {
       if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf(" -> joined, IP %s\n", WiFi.localIP().toString().c_str());
+        Serial.printf(" -> joined at %s\n", WiFi.localIP().toString().c_str());
         g_joinInProgress = false;
-        Serial.printf("[%s] joined '%s' at %s\n", tag, ssid.c_str(),
-                      WiFi.localIP().toString().c_str());
         return true;
       }
       vTaskDelay(pdMS_TO_TICKS(200));
@@ -726,10 +722,17 @@ static void bleJoinTask(void *arg) {
 
 // The app writes the SSID first, then the password. The second write is what
 // starts the join, so a half-typed pair never gets used.
+// A network name is at most 32 bytes and a password at most 63, so anything
+// longer is refused instead of being cut short without a word.
 class WifiSsidCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pChar) override {
-    g_bleSsid = pChar->getValue();
-    Serial.printf("[ble] ssid set (%u chars)\n", (unsigned)g_bleSsid.length());
+    const String value = pChar->getValue();
+    if (value.length() == 0 || value.length() > 32) {
+      Serial.printf("[ble] network name refused (%u bytes)\n", (unsigned)value.length());
+      return;
+    }
+    g_bleSsid = value;
+    Serial.printf("[ble] network name set (%u bytes)\n", (unsigned)g_bleSsid.length());
   }
 };
 
@@ -740,6 +743,10 @@ class WifiPassCallbacks : public BLECharacteristicCallbacks {
       return;
     }
     const String pass = pChar->getValue();
+    if (pass.length() > 63) {
+      Serial.printf("[ble] password refused (%u bytes)\n", (unsigned)pass.length());
+      return;
+    }
 
     Preferences prefs;
     if (prefs.begin("wificfg", false)) {
@@ -3029,6 +3036,9 @@ static esp_err_t bluetooth_handler(httpd_req_t *req) {
       <tr><td><code>0xA0A2</code></td><td>Clip state</td><td>Notify</td></tr>
       <tr><td><code>0xA0A3</code></td><td>Capture trigger</td><td>Write</td></tr>
       <tr><td><code>0xA0A4</code></td><td>Device info</td><td>Read</td></tr>
+      <tr><td><code>0xA0A5</code></td><td>Wi-Fi name</td><td>Write</td></tr>
+      <tr><td><code>0xA0A6</code></td><td>Network state (JSON)</td><td>Read / notify</td></tr>
+      <tr><td><code>0xA0A7</code></td><td>Wi-Fi password</td><td>Write</td></tr>
     </table>
     <p class="sub" style="margin-top:10px">The name is <code>XiaoCam</code>. Write any byte to <code>0xA0A3</code> to start a new clip.</p>
   </section>
@@ -4362,20 +4372,20 @@ void setup() {
 
   // Wi-Fi handover (app sets up the camera without the web page).
   static const uint16_t WIFI_SSID_CHAR_UUID = 0xA0A5;
-  pWifiSsidChar = pService->createCharacteristic(
+  BLECharacteristic* pSsidChar = pService->createCharacteristic(
       BLEUUID(WIFI_SSID_CHAR_UUID),
       BLECharacteristic::PROPERTY_WRITE
   );
-  pWifiSsidChar->setValue("");
-  pWifiSsidChar->setCallbacks(new WifiSsidCallbacks());
+  pSsidChar->setValue("");
+  pSsidChar->setCallbacks(new WifiSsidCallbacks());
 
   static const uint16_t WIFI_PASS_CHAR_UUID = 0xA0A7;
-  pWifiPassChar = pService->createCharacteristic(
+  BLECharacteristic* pPassChar = pService->createCharacteristic(
       BLEUUID(WIFI_PASS_CHAR_UUID),
       BLECharacteristic::PROPERTY_WRITE
   );
-  pWifiPassChar->setValue("");
-  pWifiPassChar->setCallbacks(new WifiPassCallbacks());
+  pPassChar->setValue("");
+  pPassChar->setCallbacks(new WifiPassCallbacks());
 
   static const uint16_t NET_CHAR_UUID = 0xA0A6;
   pNetChar = pService->createCharacteristic(
@@ -4398,7 +4408,8 @@ void setup() {
     Serial.printf("BLE advertising as 'XiaoCam' (%s)\n",
                   BLEDevice::getAddress().toString().c_str());
 
-    Serial.println("BLE service initialized with 4 characteristics");
+    // Seven: motion, clip, trigger, info, SSID, password and network state.
+    Serial.println("BLE service ready with 7 characteristics");
     }  // pServer valid
   }
   else {
@@ -4645,19 +4656,18 @@ void loop() {
     // Network state for the app: it polls this until it sees an address, then
     // switches from Bluetooth to HTTP.
     if (pNetChar) {
-      // The app reads this over Bluetooth. "joining" lets it keep waiting, and
-      // "error" tells the user why the last attempt failed instead of leaving
-      // them with a password field and no answer.
-      char net[320];
+      // The app parses exactly these four fields (see NetState in
+      // app/lib/ble.dart), so keep the names and the string "true" in step.
+      //   connected  the camera is on a network and "ip" can be used
+      //   ip         its address, empty while it has none
+      //   joining    an attempt is running; the app should wait
+      //   error      why the last attempt failed, empty when none did
+      char net[224];
       const bool sta = (WiFi.status() == WL_CONNECTED) && !g_apMode;
       snprintf(net, sizeof(net),
-               "{\"mode\":\"%s\",\"ip\":\"%s\",\"connected\":%s,\"ssid\":\"%s\","
-               "\"rssi\":%d,\"joining\":%s,\"error\":\"%s\"}",
-               sta ? "sta" : "ap",
-               sta ? WiFi.localIP().toString().c_str() : WiFi.softAPIP().toString().c_str(),
+               "{\"connected\":%s,\"ip\":\"%s\",\"joining\":%s,\"error\":\"%s\"}",
                sta ? "true" : "false",
-               WiFi.SSID().c_str(),
-               sta ? WiFi.RSSI() : 0,
+               sta ? WiFi.localIP().toString().c_str() : "",
                g_joinInProgress ? "true" : "false",
                sta ? "" : g_joinError.c_str());
       pNetChar->setValue(net);

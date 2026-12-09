@@ -3,40 +3,28 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
-/// What the camera reports on GET /status.
+/// The parts of the camera's GET /status reply that the app shows.
+///
+/// The firmware sends more (motion, signal, clip folder), but the app does not
+/// use them, so they are not read here.
 class CameraStatus {
   final bool recording;
-  final bool motionEnabled;
   final bool sdAvailable;
   final bool power;
   final int battery;
-  final int batteryMv;
-  final int rssi;
-  final String ip;
-  final String clipDir;
 
   const CameraStatus({
     required this.recording,
-    required this.motionEnabled,
     required this.sdAvailable,
     required this.power,
     required this.battery,
-    required this.batteryMv,
-    required this.rssi,
-    required this.ip,
-    required this.clipDir,
   });
 
   factory CameraStatus.fromJson(Map<String, dynamic> j) => CameraStatus(
         recording: j['recording'] == true,
-        motionEnabled: j['motionEnabled'] == true,
         sdAvailable: j['sdAvailable'] == true,
         power: j['power'] == true,
         battery: (j['battery'] as num?)?.toInt() ?? 0,
-        batteryMv: (j['batteryMv'] as num?)?.toInt() ?? 0,
-        rssi: (j['rssi'] as num?)?.toInt() ?? 0,
-        ip: (j['ip'] ?? '') as String,
-        clipDir: (j['clipDir'] ?? '') as String,
       );
 }
 

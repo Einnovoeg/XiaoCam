@@ -4,12 +4,61 @@ import 'dart:convert';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+/// What the camera published on the network characteristic (0xA0A6).
+///
+/// The firmware builds this object in one place (see `pNetChar` in the
+/// firmware's main.cpp). Both sides must keep these four names the same.
+class NetState {
+  /// True when the camera has joined a network and [ip] is usable.
+  final bool connected;
+
+  /// True while the camera is trying the details it was given.
+  final bool joining;
+
+  /// The camera's address, empty when it is not on a network.
+  final String ip;
+
+  /// Why the last join failed, empty when there is no failure to report.
+  final String error;
+
+  const NetState({
+    this.connected = false,
+    this.joining = false,
+    this.ip = '',
+    this.error = '',
+  });
+
+  /// Reads the JSON. A malformed or partial value gives an empty state rather
+  /// than an exception, because the value arrives as unsolicited notifications.
+  factory NetState.parse(String? json) {
+    if (json == null || !json.startsWith('{')) return const NetState();
+    try {
+      final map = jsonDecode(json) as Map<String, dynamic>;
+      return NetState(
+        connected: map['connected'] == true,
+        joining: map['joining'] == true,
+        ip: (map['ip'] ?? '') as String,
+        error: (map['error'] ?? '') as String,
+      );
+    } catch (_) {
+      return const NetState();
+    }
+  }
+}
+
 /// Bluetooth side of the camera setup.
 ///
-/// The firmware advertises service 0xA0A0 with three extra characteristics:
-///   0xA0A5  write      network name (SSID)
-///   0xA0A6  read/notify JSON with the address once the camera has joined
-///   0xA0A7  write      network password; this write starts the join
+/// The firmware advertises one service with seven characteristics. The app uses
+/// the last three; the first four serve the web page and capture triggers:
+///
+///   0xA0A0  service
+///   0xA0A1  notify   motion state
+///   0xA0A2  notify   clip state
+///   0xA0A3  write    capture trigger
+///   0xA0A4  read     device name
+///   0xA0A5  write    network name (SSID)
+///   0xA0A6  read/notify JSON NetState
+///   0xA0A7  write    network password; this write starts the join
 ///
 /// The app writes the name, then the password, then watches 0xA0A6. As soon as
 /// an address appears it stops using Bluetooth and talks over Wi-Fi.
@@ -22,15 +71,12 @@ class BleCamera {
   BluetoothDevice? _device;
   BluetoothCharacteristic? _ssid;
   BluetoothCharacteristic? _pass;
-  BluetoothCharacteristic? _net;
   StreamSubscription<List<int>>? _netSub;
 
-  final StreamController<String> _netUpdates = StreamController<String>.broadcast();
+  final StreamController<NetState> _netUpdates = StreamController<NetState>.broadcast();
 
-  BluetoothDevice? get device => _device;
-  bool get isConnected => _device?.isConnected ?? false;
-  String? lastNetworkJson;
-  Stream<String> get networkUpdates => _netUpdates.stream;
+  /// Every network state the camera sends, already parsed.
+  Stream<NetState> get networkUpdates => _netUpdates.stream;
 
   /// Ask for the permissions the scan needs. Returns null on success, or a
   /// sentence that can be shown to the user.
@@ -61,36 +107,40 @@ class BleCamera {
     return granted ? null : 'Bluetooth permission was refused.';
   }
 
-  /// Scan for cameras that advertise the camera service.
+  /// Scans for a camera and calls [onResult] once for each new candidate.
   Future<void> scan({
     required void Function(ScanResult result) onResult,
-    Duration timeout = const Duration(seconds: 8),
+    Duration timeout = const Duration(seconds: 10),
   }) async {
     await FlutterBluePlus.stopScan();
+
+    // Filter on this side, not inside the scan: the camera did not always put
+    // its service UUID in the advertising packet, and a scan filtered on that
+    // UUID then found nothing at all, even with the camera a metre away.
+    final seen = <String>{};
     final sub = FlutterBluePlus.onScanResults.listen((results) {
       for (final r in results) {
-        // Filter on this side, not in the scan itself. The camera did not always
-        // put its service UUID in the advertising packet, and a scan filtered on
-        // that UUID then found nothing at all, even with the camera a metre away.
-        final name = '${r.device.platformName} ${r.advertisementData.advName}'
-            .toLowerCase();
-        final hasService = r.advertisementData.serviceUuids.contains(serviceUuid);
-        if (hasService || name.contains('xiaocam')) onResult(r);
+        final name = '${r.device.platformName} ${r.advertisementData.advName}'.toLowerCase();
+        final isCamera = r.advertisementData.serviceUuids.contains(serviceUuid) ||
+            name.contains('xiaocam');
+        if (isCamera && seen.add(r.device.remoteId.str)) onResult(r);
       }
     });
+
     try {
       await FlutterBluePlus.startScan(timeout: timeout);
-    } finally {
-      // startScan returns when the timeout ends on some versions, immediately on
-      // others, so wait out the window and then stop explicitly.
+      // startScan returns at once, so wait out the window ourselves before
+      // stopping; otherwise the list stays empty on a fast phone.
       await Future<void>.delayed(timeout);
+    } finally {
       await FlutterBluePlus.stopScan();
       await sub.cancel();
     }
   }
 
-  /// Connect and find the Wi-Fi characteristics.
+  /// Connects and finds the Wi-Fi characteristics.
   Future<void> connect(BluetoothDevice device) async {
+    await disconnect();
     _device = device;
     await device.connect(timeout: const Duration(seconds: 12));
 
@@ -103,73 +153,35 @@ class BleCamera {
       throw Exception('This device is not a XiaoCam');
     }
 
+    BluetoothCharacteristic? net;
     for (final c in service.characteristics) {
       if (c.uuid == ssidUuid) _ssid = c;
       if (c.uuid == passUuid) _pass = c;
-      if (c.uuid == netUuid) _net = c;
+      if (c.uuid == netUuid) net = c;
     }
     if (_ssid == null || _pass == null) {
       throw Exception('The camera has no Wi-Fi setup service');
     }
 
-    final net = _net;
     if (net != null) {
       await net.setNotifyValue(true);
-      _netSub = net.onValueReceived.listen((value) {
-        final text = utf8.decode(value);
-        lastNetworkJson = text;
-        _netUpdates.add(text);
-      });
+      _netSub = net.onValueReceived.listen(
+        (value) => _netUpdates.add(NetState.parse(utf8.decode(value))),
+      );
       try {
+        // The first read gives the state straight away; notifications carry it
+        // from then on.
         await net.read();
-        final value = net.lastValue;
-        if (value.isNotEmpty) {
-          lastNetworkJson = utf8.decode(value);
+        if (net.lastValue.isNotEmpty) {
+          _netUpdates.add(NetState.parse(utf8.decode(net.lastValue)));
         }
       } catch (_) {
-        // A failed first read is fine: notifications carry the same JSON.
+        // A failed first read is fine: notifications still arrive.
       }
     }
   }
 
-  /// Why the last join failed, as the camera reports it, or null.
-  static String? errorFromJson(String? json) {
-    if (json == null || !json.startsWith('{')) return null;
-    try {
-      final map = jsonDecode(json) as Map<String, dynamic>;
-      final text = (map['error'] ?? '') as String;
-      return text.isEmpty ? null : text;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// True while the camera is trying the details it was given.
-  static bool joiningFromJson(String? json) {
-    if (json == null || !json.startsWith('{')) return false;
-    try {
-      return (jsonDecode(json) as Map<String, dynamic>)['joining'] == true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  /// The address the camera reports, or null while it is still joining.
-  static String? ipFromJson(String? json) {
-    if (json == null || !json.startsWith('{')) return null;
-    try {
-      final map = jsonDecode(json) as Map<String, dynamic>;
-      if (map['connected'] == true) {
-        final ip = (map['ip'] ?? '') as String;
-        return ip.isEmpty ? null : ip;
-      }
-    } catch (_) {
-      return null;
-    }
-    return null;
-  }
-
-  /// Send the network details. The password goes last, because that write is
+  /// Sends the network details. The password goes last, because that write is
   /// what makes the camera start joining.
   Future<void> sendWifi(String ssid, String password) async {
     final s = _ssid;
@@ -177,6 +189,9 @@ class BleCamera {
     if (s == null || p == null) {
       throw Exception('Connect to the camera over Bluetooth first');
     }
+    // The firmware limits are 32 bytes for the name and 63 for the password.
+    if (ssid.length > 32) throw Exception('The Wi-Fi name is longer than 32 characters');
+    if (password.length > 63) throw Exception('The password is longer than 63 characters');
     await s.write(utf8.encode(ssid), withoutResponse: false);
     await p.write(utf8.encode(password), withoutResponse: false);
   }
@@ -192,6 +207,5 @@ class BleCamera {
     _device = null;
     _ssid = null;
     _pass = null;
-    _net = null;
   }
 }

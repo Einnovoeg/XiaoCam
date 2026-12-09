@@ -20,9 +20,13 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 /**
- * Flutter host. The only native work here is saving a file the Dart side has
- * already downloaded: Dart cannot insert into MediaStore on its own without a
- * package, and this keeps the Android behaviour in one small, testable place.
+ * Flutter host. The Dart side does the camera traffic; this class does the four
+ * things Dart cannot do on its own:
+ *
+ *   save         write a downloaded file into MediaStore
+ *   recordClip   build an MP4 with sound (see ClipRecorder)
+ *   scanWifi     list the Wi-Fi names the phone can see
+ *   useWifiNetwork  send this app's traffic out over Wi-Fi, not a VPN
  */
 class MainActivity : FlutterActivity() {
 
@@ -77,7 +81,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
-        MethodChannel(engine.dartExecutor.binaryMessenger, "xiaocam/save")
+        MethodChannel(engine.dartExecutor.binaryMessenger, "xiaocam/native")
             .setMethodCallHandler { call, result ->
                 if (call.method == "recordClip") {
                     val base = call.argument<String>("base") ?: ""

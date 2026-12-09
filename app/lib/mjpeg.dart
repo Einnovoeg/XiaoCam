@@ -16,8 +16,6 @@ class MjpegStream {
   bool _inFrame = false;
   int _previous = -1;
 
-  bool get isRunning => _sub != null;
-
   Future<void> start({
     required http.Request request,
     required void Function(Uint8List jpeg) onFrame,

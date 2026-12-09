@@ -54,7 +54,7 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin {
-  static const MethodChannel _saveChannel = MethodChannel('xiaocam/save');
+  static const MethodChannel _native = MethodChannel('xiaocam/native');
 
   late TabController _tabs;
 
@@ -123,7 +123,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
   /// camera cannot be reached even when the phone is joined to its network.
   Future<void> _useWifi() async {
     try {
-      final r = await _saveChannel.invokeMethod<String>('useWifiNetwork');
+      final r = await _native.invokeMethod<String>('useWifiNetwork');
       debugPrint('[xiaocam] network bind: $r');
     } on PlatformException catch (e) {
       debugPrint('[xiaocam] network bind failed: ${e.message}');
@@ -155,7 +155,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
       if (_host.text.trim().isEmpty) return;
       try {
         final s = await _api.status();
-        debugPrint('[xiaocam] status ok battery=${s.battery} ip=${s.ip}');
+        debugPrint('[xiaocam] status ok battery=${s.battery} recording=${s.recording}');
         if (mounted) {
           setState(() {
             _status = s;
@@ -189,7 +189,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
 
   Future<void> _saveBytes(Uint8List bytes, String name, String mime) async {
     try {
-      final where = await _saveChannel.invokeMethod<String>(
+      final where = await _native.invokeMethod<String>(
         'save',
         {'bytes': bytes, 'name': name, 'mime': mime},
       );
@@ -207,7 +207,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
     await _saveSettings();
     await _useWifi();
     _say('Recording 10 seconds of video…');
-    final where = await _saveChannel.invokeMethod<String>('recordClip', {
+    final where = await _native.invokeMethod<String>('recordClip', {
       'base': _api.base,
       'user': _user.text,
       'pass': _pass.text,
@@ -671,20 +671,18 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
         _connected = device;
         _bleStatus = 'Ready. Type your Wi-Fi name and password.';
       });
-      _ble.networkUpdates.listen((json) {
+      _ble.networkUpdates.listen((state) {
         if (!mounted) return;
-        final ip = BleCamera.ipFromJson(json);
-        final error = BleCamera.errorFromJson(json);
-        if (ip != null) {
+        if (state.connected && state.ip.isNotEmpty) {
           setState(() {
-            _host.text = ip;
-            _bleStatus = 'Joined. Camera is at $ip';
+            _host.text = state.ip;
+            _bleStatus = 'Joined. Camera is at ${state.ip}';
           });
           _saveSettings();
           _startStatusPolling();
-        } else if (error != null) {
-          setState(() => _bleStatus = 'The camera says: $error');
-        } else if (BleCamera.joiningFromJson(json)) {
+        } else if (state.error.isNotEmpty) {
+          setState(() => _bleStatus = 'The camera says: ${state.error}');
+        } else if (state.joining) {
           setState(() => _bleStatus = 'Camera is joining your Wi-Fi…');
         }
       });
@@ -708,7 +706,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
           return;
         }
       }
-      final list = await _saveChannel.invokeListMethod<Map<dynamic, dynamic>>('scanWifi');
+      final list = await _native.invokeListMethod<Map<dynamic, dynamic>>('scanWifi');
       if (!mounted) return;
       setState(() {
         _wifiNetworks = (list ?? []).map((e) => e.cast<String, dynamic>()).toList();
