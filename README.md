@@ -22,6 +22,11 @@ from a phone with no cable and no app.
 - Protects one clip from being overwritten
 - Downloads a whole clip as a `.tar` file with one click
 - Single JPEG still from `/capture` for apps, with or without an SD card
+- **Audio only.** Records the PDM microphone to a 16 kHz mono WAV file, either
+  to the device you are using or to the SD card. See the Audio page (`/sound`).
+- **Saves straight to your phone or computer.** Stills, sound and whole clips
+  download to the browser's Downloads folder. An SD card is optional for stills
+  and sound.
 - **Detects the fitted camera at boot.** It reads the sensor ID and probes the
   driver for the largest frame size that really works, then offers only those
   sizes in the UI. Swap an OV2640 for an OV3660 or OV5640 and it adapts without
@@ -177,7 +182,8 @@ back arrow to the home screen and the same footer links.
 | `/live` | Live view, record, protect, motion, snapshot, clip download |
 | `/camera` | Resolution, quality, motion threshold, frame interval, clip length, on/off switches |
 | `/tuning` | Brightness, contrast, saturation, sharpness, denoise, exposure, gain, effects, white balance, mirror and flip |
-| `/still` | Save one still picture, with or without the SD card |
+| `/still` | Save one still picture to this device, with or without the SD card |
+| `/sound` | Record sound only: 5, 10, 15 or 30 seconds, to this device or also to the SD card |
 | `/wifi` | Join a network, device login, HTTPS certificate |
 | `/bluetooth` | BLE radio, service table, test trigger |
 | `/clips` | Clips on the SD card: free space, frames, download |
@@ -204,6 +210,7 @@ back arrow to the home screen and the same footer links.
 | `/connect?ssid=…&pass=…` | GET | Save Wi-Fi and restart |
 | `/setauth?user=…&pass=…` | POST | Save or clear the device login |
 | `/setcert` | POST | Save a PEM certificate and key, then restart for HTTPS |
+| `/audio?seconds=N&save=0\|1` | GET | Record the microphone (1–30 s) and return a WAV file |
 | `/control?action=newclip` | GET | Start a new clip (same as the BLE trigger) |
 | `/setup` | GET | Setup page |
 
@@ -249,7 +256,11 @@ This is an honest list. Please read it before you open an issue.
 - **The Android app in `android/` is unfinished** (it has no `MainActivity`) and
   is not part of the published repository.
 - The access point password `xiaocam123` is a fixed default.
-- No OTA update, no time stamp on frames, no audio.
+- **The microphone was not tested on hardware.** The PDM driver (GPIO41 data,
+  GPIO42 clock) builds and the page works against a mock, but no recording has
+  been made on a real board yet.
+- No OTA update, no time stamp on frames.
+- Sound and video are separate files; there is no film with sound.
 - One camera per device; no multi-camera view.
 
 **Help wanted**

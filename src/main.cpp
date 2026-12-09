@@ -12,6 +12,10 @@
 #include <SPI.h>
 #include <SD.h>
 #include "freertos/FreeRTOS.h"
+// PDM microphone (ESP-IDF I2S driver). The Sense board has a digital mic on
+// GPIO41 (data) and GPIO42 (clock).
+#include <driver/i2s_pdm.h>
+#include <driver/i2s_common.h>
 // NVS preference keys for per-device credentials
 #define NVS_AUTH_USERNAME "auth_username"
 #define NVS_AUTH_PASSWORD "auth_password"
@@ -435,8 +439,8 @@ static bool           g_httpsActive = false;  // true when port 443 is listening
 static void saveAppSettingsToNVS();
 
 // Number of URI handlers we register (keep in sync with registerHandlers()).
-// 9 pages plus 13 API entries (the settings API takes two verbs).
-#define XIAOCAM_URI_COUNT 22
+// 10 pages plus 14 API entries (the settings API takes two verbs).
+#define XIAOCAM_URI_COUNT 24
 
 // Set to true once an SD card mounts successfully. When false, the camera
 // and web UI still work; recording/motion are skipped and the /clips and
@@ -927,8 +931,8 @@ static bool motionCheckAndUpdate(uint32_t nowMs) {
 // Web UI (HTML)
 // =========================
 // The UI is a small site, not one long page: a home screen with tiles, and one
-// page per job (live view, camera settings, image tuning, capture, Wi-Fi,
-// Bluetooth, clips). Every page shares the CSS and the small helper script
+// page per job (live view, camera settings, image tuning, capture, audio,
+// Wi-Fi, Bluetooth, clips). Every page shares the CSS and the small helper script
 // below, and every page except the home screen has a back arrow to "/".
 //
 // Pages are sent in chunks so the whole document never has to sit in one
@@ -1099,6 +1103,7 @@ static const char PAGE_FOOT[] PROGMEM = R"rawliteral(
   <a href="/" title="Back to the main page">Home</a>
   <a href="/live" title="Live view">Live</a>
   <a href="/clips" title="Clips on the SD card">Clips</a>
+  <a href="/sound" title="Record sound">Audio</a>
   <a href="/wifi" title="Wi-Fi and login">Wi-Fi</a>
   <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
 </nav>
@@ -1175,6 +1180,9 @@ static esp_err_t index_handler(httpd_req_t *req) {
       <a class="tile" href="/still" title="Save one picture">
         <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M5 18l5-5 4 4 3-3 3 3"/></svg>
         <b>Capture</b><em>Save one still picture</em></a>
+      <a class="tile" href="/sound" title="Record sound only, no picture">
+        <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3M8 21h8"/></svg>
+        <b>Audio</b><em>Record sound only</em></a>
       <a class="tile" href="/wifi" title="Join a network and set the login">
         <svg viewBox="0 0 24 24"><path d="M4 9a13 13 0 0116 0M7 13a9 9 0 0110 0M10 17a4 4 0 014 0"/><circle cx="12" cy="20" r="1"/></svg>
         <b>Wi-Fi</b><em>Network, login, HTTPS</em></a>
@@ -1535,7 +1543,7 @@ static esp_err_t still_handler(httpd_req_t *req) {
 
   httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
     <h2>One picture</h2>
-    <p class="sub">The camera takes a single JPEG frame. It works with or without an SD card.</p>
+    <p class="sub">The camera takes one JPEG frame and sends it to this device. Your browser saves it in Downloads. An SD card is not needed.</p>
     <div class="bar-buttons">
       <button class="primary" onclick="shot(false)" title="Download one JPEG frame to this device">Save still</button>
       <button onclick="shot(true)" title="Capture one frame, keep a copy on the SD card, and download it">Save still and keep on SD</button>
@@ -1564,6 +1572,248 @@ static esp_err_t still_handler(httpd_req_t *req) {
       setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
       XC.msg("Still saved (" + Math.round(blob.size / 1024) + " KB).", "ok");
     }catch(e){ XC.msg("Capture failed. " + e.message, "err"); }
+  };
+})();
+</script>
+)html");
+
+  return pageEnd(req, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Audio: record from the PDM microphone to a WAV file.
+// ---------------------------------------------------------------------------
+// The Sense board has a MEMS microphone wired as PDM: clock on GPIO42, data on
+// GPIO41. It uses I2S port 0, which the camera does not touch (the camera uses
+// LEDC for its clock), so audio and video can run together.
+//
+// The ESP32-S3 is a 32-bit chip, so the microphone is mono 16-bit PCM. A WAV
+// header is built by hand; see http://soundfile.sapp.org/doc/WaveFormat/.
+static const uint32_t AUDIO_SAMPLE_RATE = 16000;
+static const uint8_t  AUDIO_BITS        = 16;
+static const uint8_t  AUDIO_CHANNELS    = 1;
+static const size_t   AUDIO_HEADER_SIZE = 44;
+
+static i2s_chan_handle_t g_micRx = NULL;
+static bool     g_audioBusy = false;
+static uint32_t g_audioCounter = 0;
+
+// Open the microphone once. Returns false when the I2S driver says no, for
+// example on a plain XIAO ESP32-S3 with no Sense expansion board.
+static bool ensureMic() {
+  if (g_micRx) return true;
+
+  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  chan_cfg.auto_clear = true;
+  if (i2s_new_channel(&chan_cfg, NULL, &g_micRx) != ESP_OK) {
+    g_micRx = NULL;
+    Serial.println("[mic] i2s_new_channel failed");
+    return false;
+  }
+
+  i2s_pdm_rx_config_t pdm_cfg = {};
+  pdm_cfg.clk_cfg  = I2S_PDM_RX_CLK_DEFAULT_CONFIG(AUDIO_SAMPLE_RATE);
+  pdm_cfg.slot_cfg = I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
+                                                    I2S_SLOT_MODE_MONO);
+  pdm_cfg.gpio_cfg.clk = GPIO_NUM_42;   // PDM clock
+  pdm_cfg.gpio_cfg.din = GPIO_NUM_41;   // PDM data
+  pdm_cfg.gpio_cfg.invert_flags.clk_inv = false;
+
+  if (i2s_channel_init_pdm_rx_mode(g_micRx, &pdm_cfg) != ESP_OK) {
+    i2s_del_channel(g_micRx);
+    g_micRx = NULL;
+    Serial.println("[mic] PDM init failed");
+    return false;
+  }
+  if (i2s_channel_enable(g_micRx) != ESP_OK) {
+    i2s_del_channel(g_micRx);
+    g_micRx = NULL;
+    Serial.println("[mic] enable failed");
+    return false;
+  }
+  Serial.println("[mic] PDM microphone ready (GPIO41 data, GPIO42 clock)");
+  return true;
+}
+
+// Fill the 44-byte PCM WAV header for a mono 16-bit stream.
+static void makeWavHeader(uint8_t *h, uint32_t dataBytes) {
+  const uint32_t byteRate = AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * (AUDIO_BITS / 8);
+  const uint32_t fileSize = dataBytes + AUDIO_HEADER_SIZE - 8;
+  const uint16_t blockAlign = AUDIO_CHANNELS * (AUDIO_BITS / 8);
+  memcpy(h, "RIFF", 4);
+  h[4] = fileSize;        h[5] = fileSize >> 8;  h[6] = fileSize >> 16;  h[7] = fileSize >> 24;
+  memcpy(h + 8, "WAVEfmt ", 8);
+  h[16] = 16; h[17] = 0; h[18] = 0; h[19] = 0;                 // Subchunk1Size
+  h[20] = 1;  h[21] = 0;                                       // PCM
+  h[22] = AUDIO_CHANNELS; h[23] = 0;
+  h[24] = AUDIO_SAMPLE_RATE; h[25] = AUDIO_SAMPLE_RATE >> 8;
+  h[26] = AUDIO_SAMPLE_RATE >> 16; h[27] = AUDIO_SAMPLE_RATE >> 24;
+  h[28] = byteRate; h[29] = byteRate >> 8; h[30] = byteRate >> 16; h[31] = byteRate >> 24;
+  h[32] = blockAlign; h[33] = blockAlign >> 8;
+  h[34] = AUDIO_BITS; h[35] = 0;
+  memcpy(h + 36, "data", 4);
+  h[40] = dataBytes; h[41] = dataBytes >> 8;
+  h[42] = dataBytes >> 16; h[43] = dataBytes >> 24;
+}
+
+// Read exactly `bytes` from the microphone into `dst`. The read is blocking,
+// so the caller is held for the length of the recording.
+static bool recordPcm(uint8_t *dst, size_t bytes, size_t *outRead) {
+  size_t total = 0;
+  const uint32_t started = millis();
+  while (total < bytes) {
+    size_t got = 0;
+    esp_err_t err = i2s_channel_read(g_micRx, dst + total, bytes - total, &got, 2000);
+    if (err != ESP_OK) {
+      Serial.printf("[mic] read failed: 0x%x\n", err);
+      break;
+    }
+    total += got;
+    // Never hang the device if the read stalls.
+    if ((uint32_t)(millis() - started) > (uint32_t)(30000 + (bytes / 32))) break;
+  }
+  *outRead = total;
+  return total > 0;
+}
+
+// GET /audio?seconds=N&save=0|1
+// Records from the microphone and returns a WAV file in the response body, so
+// the browser saves it to the phone or computer. With save=1 a copy also goes
+// into the current clip folder on the SD card.
+static esp_err_t audio_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  int seconds = 10;
+  bool saveToSd = false;
+  char query[96] = {0};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char v[16] = {0};
+    if (httpd_query_key_value(query, "seconds", v, sizeof(v)) == ESP_OK) {
+      seconds = atoi(v);
+    }
+    if (httpd_query_key_value(query, "save", v, sizeof(v)) == ESP_OK) {
+      saveToSd = (atoi(v) != 0);
+    }
+  }
+  if (seconds < 1) seconds = 1;
+  if (seconds > 30) seconds = 30;   // 30 s is 960 KB of PSRAM; keep a ceiling
+
+  if (g_audioBusy) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Microphone is busy");
+    return ESP_FAIL;
+  }
+  if (!ensureMic()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                        "Microphone not available on this board");
+    return ESP_FAIL;
+  }
+
+  const size_t want = (size_t)seconds * AUDIO_SAMPLE_RATE * (AUDIO_BITS / 8) * AUDIO_CHANNELS;
+  uint8_t *buf = (uint8_t *)ps_malloc(want);
+  if (!buf) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Not enough memory for that length");
+    return ESP_FAIL;
+  }
+
+  g_audioBusy = true;
+  Serial.printf("[mic] recording %d s (%u bytes)\n", seconds, (unsigned)want);
+  size_t got = 0;
+  const bool ok = recordPcm(buf, want, &got);
+  g_audioBusy = false;
+
+  if (!ok || got == 0) {
+    free(buf);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Recording failed");
+    return ESP_FAIL;
+  }
+
+  uint8_t header[AUDIO_HEADER_SIZE];
+  makeWavHeader(header, (uint32_t)got);
+
+  // Optional copy on the SD card, inside the current clip folder so it travels
+  // with the clip when that is downloaded.
+  if (saveToSd && g_sdAvailable && g_currentClipDir[0]) {
+    char path[64];
+    snprintf(path, sizeof(path), "%s/audio_%06lu.wav",
+             g_currentClipDir, (unsigned long)g_audioCounter++);
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+      File f = SD.open(path, FILE_WRITE);
+      if (f) {
+        f.write(header, AUDIO_HEADER_SIZE);
+        f.write(buf, got);
+        f.close();
+        Serial.printf("[mic] saved %s\n", path);
+      }
+      xSemaphoreGive(g_sd_mutex);
+    }
+  }
+
+  char disp[64];
+  snprintf(disp, sizeof(disp), "attachment; filename=\"xiaocam_%lu.wav\"",
+           (unsigned long)(millis() / 1000));
+  httpd_resp_set_type(req, "audio/wav");
+  httpd_resp_set_hdr(req, "Content-Disposition", disp);
+  httpd_resp_send_chunk(req, (const char *)header, AUDIO_HEADER_SIZE);
+  httpd_resp_send_chunk(req, (const char *)buf, got);
+  httpd_resp_send_chunk(req, NULL, 0);
+  free(buf);
+  return ESP_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Audio page.
+// ---------------------------------------------------------------------------
+static esp_err_t sound_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+  pageBegin(req, "Audio", true);
+
+  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    <h2>Record sound</h2>
+    <p class="sub">The microphone is on the Sense expansion board. The recording is saved to this device (the phone or computer you are using). It also works without an SD card.</p>
+    <label for="secs">Length</label>
+    <select id="secs" title="How long to record">
+      <option value="5">5 seconds</option>
+      <option value="10" selected>10 seconds</option>
+      <option value="15">15 seconds</option>
+      <option value="30">30 seconds</option>
+    </select>
+    <div class="bar-buttons">
+      <button class="primary" id="btnRec" onclick="record(false)" title="Record and save the file to this device">Save to this device</button>
+      <button onclick="record(true)" title="Record, save to this device, and keep a copy in the current clip folder on the SD card">Save to this device and SD</button>
+    </div>
+    <div id="msg" role="status" aria-live="polite"></div>
+  </section>
+  <section class="panel">
+    <h2>For apps</h2>
+    <p class="sub">Use <code>/audio?seconds=10</code> for a WAV file in the response. Add <code>&amp;save=1</code> to keep a copy on the SD card. The longest recording is 30 seconds.</p>
+  </section>
+)html");
+
+  httpd_resp_sendstr_chunk(req, R"html(<script>
+(function(){
+  "use strict";
+  window.record = async function(saveToSd){
+    const secs = document.getElementById("secs").value;
+    const btn = document.getElementById("btnRec");
+    btn.disabled = true;
+    XC.msg("Recording " + secs + " seconds…");
+    try{
+      const r = await XC.api("/audio?seconds=" + secs + "&save=" + (saveToSd ? 1 : 0));
+      const blob = await r.blob();
+      if (!blob.size) throw new Error("empty recording");
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "xiaocam_" + Date.now() + ".wav";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
+      XC.msg("Saved " + Math.round(blob.size / 1024) + " KB to this device" +
+             (saveToSd ? " and to the SD card." : "."), "ok");
+    }catch(e){
+      XC.msg("Recording failed. " + e.message, "err");
+    }finally{
+      btn.disabled = false;
+    }
   };
 })();
 </script>
@@ -2148,7 +2398,8 @@ static esp_err_t clips_handler(httpd_req_t *req) {
           bool isDir = e.isDirectory();
           String nm = e.name();
           e.close();
-          if (isDir || !nm.endsWith(".jpg")) continue;
+          // Frames and audio recordings both live in the clip folder.
+          if (isDir || !(nm.endsWith(".jpg") || nm.endsWith(".wav"))) continue;
           String full = String(dirName) + "/" + nm;
           html += "<div class=\"row\"><span>";
           html += nm;
@@ -2778,6 +3029,7 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/camera",    .method=HTTP_GET, .handler=camera_handler,    .user_ctx=NULL },
     { .uri="/tuning",    .method=HTTP_GET, .handler=tuning_handler,    .user_ctx=NULL },
     { .uri="/still",     .method=HTTP_GET, .handler=still_handler,     .user_ctx=NULL },
+    { .uri="/sound",     .method=HTTP_GET, .handler=sound_handler,     .user_ctx=NULL },
     { .uri="/wifi",      .method=HTTP_GET, .handler=wifi_handler,      .user_ctx=NULL },
     { .uri="/bluetooth", .method=HTTP_GET, .handler=bluetooth_handler, .user_ctx=NULL },
     { .uri="/clips",     .method=HTTP_GET, .handler=clips_handler,     .user_ctx=NULL },
@@ -2799,6 +3051,8 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/connect",   .method=HTTP_GET, .handler=connect_handler,   .user_ctx=NULL },
     { .uri="/setauth",   .method=HTTP_POST, .handler=setauth_handler,  .user_ctx=NULL },
     { .uri="/setcert",   .method=HTTP_POST, .handler=setcert_handler,  .user_ctx=NULL },
+    // Records the microphone and returns a WAV file in the body.
+    { .uri="/audio",     .method=HTTP_GET, .handler=audio_handler,     .user_ctx=NULL },
   };
 
   const size_t count = sizeof(uris) / sizeof(uris[0]);
