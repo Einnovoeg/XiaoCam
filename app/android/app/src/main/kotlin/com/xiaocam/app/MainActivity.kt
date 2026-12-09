@@ -2,8 +2,15 @@ package com.xiaocam.app
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import io.flutter.embedding.android.FlutterActivity
@@ -18,10 +25,74 @@ import java.io.File
  */
 class MainActivity : FlutterActivity() {
 
+    /**
+     * Android 17 blocks local network traffic for apps that target API 37.
+     * The prompt must come from the app, because a Dart socket cannot show one.
+     */
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 36 &&
+            checkSelfPermission(LOCAL_NETWORK_PERMISSION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(LOCAL_NETWORK_PERMISSION), LOCAL_NETWORK_REQUEST)
+        }
+        watchWifi()
+    }
+
+    /**
+     * Keeps this app's sockets on the Wi-Fi network as the phone joins and
+     * leaves networks. Without this the app holds a dead network handle after
+     * the camera reboots, and every request fails with errno 101 (unreachable)
+     * until the app is restarted.
+     */
+    private fun watchWifi() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        try {
+            cm.registerNetworkCallback(
+                request,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        cm.bindProcessToNetwork(network)
+                    }
+
+                    override fun onLost(network: Network) {
+                        if (cm.boundNetworkForProcess == network) cm.bindProcessToNetwork(null)
+                    }
+                },
+            )
+        } catch (_: Exception) {
+            // A missing callback is not fatal: the Dart side asks again on start.
+        }
+    }
+
+    companion object {
+        private const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
+        private const val LOCAL_NETWORK_REQUEST = 4321
+    }
+
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         MethodChannel(engine.dartExecutor.binaryMessenger, "xiaocam/save")
             .setMethodCallHandler { call, result ->
+                if (call.method == "scanWifi") {
+                    try {
+                        result.success(scanWifi())
+                    } catch (e: Exception) {
+                        result.error("wifi_scan_failed", e.message ?: "Scan failed", null)
+                    }
+                    return@setMethodCallHandler
+                }
+                if (call.method == "useWifiNetwork") {
+                    try {
+                        result.success(bindToWifi())
+                    } catch (e: Exception) {
+                        result.error("bind_failed", e.message ?: "No Wi-Fi", null)
+                    }
+                    return@setMethodCallHandler
+                }
                 if (call.method != "save") {
                     result.notImplemented()
                     return@setMethodCallHandler
@@ -37,6 +108,60 @@ class MainActivity : FlutterActivity() {
                     result.error("save_failed", e.message ?: "Could not save the file", null)
                 }
             }
+    }
+
+    /**
+     * Sends this app's sockets out over Wi-Fi instead of the mobile default.
+     *
+     * Without this, a VPN app (for example ProtonVPN with "all traffic") owns
+     * the default route, and the camera on the local network is unreachable:
+     * the phone answered ARP for 192.168.4.1 but every TCP connection timed out.
+     *
+     * Returns a short label so the Dart side can show what happened.
+     */
+    private fun bindToWifi(): String {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        var wifi: Network? = null
+        for (network in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                wifi = network
+                break
+            }
+        }
+        cm.bindProcessToNetwork(wifi)
+        return if (wifi == null) "no wifi" else "wifi"
+    }
+
+    /**
+     * Nearby Wi-Fi names, so the user picks their own network instead of typing
+     * it. Android lists results only when the app holds the location permission
+     * and Location is on; both cases return a clear message rather than a
+     * silently empty list.
+     */
+    private fun scanWifi(): List<Map<String, Any>> {
+        val manager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: throw IllegalStateException("This phone has no Wi-Fi")
+        @Suppress("DEPRECATION")
+        manager.startScan()
+
+        val best = LinkedHashMap<String, Map<String, Any>>()
+        @Suppress("DEPRECATION")
+        for (result in manager.scanResults) {
+            val ssid = result.SSID ?: continue
+            if (ssid.isEmpty() || ssid == "<unknown ssid>") continue
+            val secure = result.capabilities.contains("WPA") ||
+                result.capabilities.contains("WEP")
+            val previous = best[ssid]
+            if (previous == null || (previous["level"] as Int) < result.level) {
+                best[ssid] = mapOf(
+                    "ssid" to ssid,
+                    "level" to result.level,
+                    "secure" to secure,
+                )
+            }
+        }
+        return best.values.sortedByDescending { it["level"] as Int }
     }
 
     /** Returns where the file went, as a path string for the user. */

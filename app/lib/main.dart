@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
@@ -68,6 +69,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
   final TextEditingController _wifiPass = TextEditingController();
 
   CameraStatus? _status;
+  String? _statusError;
   ui.Image? _frame;
   bool _streaming = false;
   bool _busy = false;
@@ -78,6 +80,9 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
   bool _scanning = false;
   String? _bleStatus;
   BluetoothDevice? _connected;
+
+  List<Map<String, dynamic>> _wifiNetworks = [];
+  bool _scanningWifi = false;
 
   @override
   void initState() {
@@ -108,7 +113,23 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
       _user.text = prefs.getString('user') ?? '';
       _pass.text = prefs.getString('pass') ?? '';
     });
+    await _useWifi();
     _startStatusPolling();
+  }
+
+  ///
+  /// Sends the camera traffic out over Wi-Fi, not over a VPN or mobile data.
+  /// A VPN app that takes all traffic also takes 192.168.x.x, and then the
+  /// camera cannot be reached even when the phone is joined to its network.
+  Future<void> _useWifi() async {
+    try {
+      final r = await _saveChannel.invokeMethod<String>('useWifiNetwork');
+      debugPrint('[xiaocam] network bind: $r');
+    } on PlatformException catch (e) {
+      debugPrint('[xiaocam] network bind failed: ${e.message}');
+    } on MissingPluginException {
+      // An older build without the native side.
+    }
   }
 
   Future<void> _saveSettings() async {
@@ -134,9 +155,28 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
       if (_host.text.trim().isEmpty) return;
       try {
         final s = await _api.status();
-        if (mounted) setState(() => _status = s);
-      } catch (_) {
-        // Keep the last good reading; the stream and saves report their own errors.
+        debugPrint('[xiaocam] status ok battery=${s.battery} ip=${s.ip}');
+        if (mounted) {
+          setState(() {
+            _status = s;
+            _statusError = null;
+          });
+        }
+      } catch (e) {
+        debugPrint('[xiaocam] status failed for ${_host.text.trim()}: $e');
+        // Keep the last good reading, but say why when the camera cannot be
+        // reached at all: a silent "--" on the battery tile hides real faults
+        // such as a VPN that also captures 192.168.x.x.
+        if (mounted) {
+          final text = 'No answer from ${_host.text.trim()}: $e';
+          setState(() {
+            _statusError = text;
+            if (_message == null) {
+              _message = text;
+              _messageIsError = true;
+            }
+          });
+        }
       }
     });
   }
@@ -283,6 +323,14 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
             _statCard('SD card', (s?.sdAvailable ?? false) ? 'Ready' : 'None'),
           ],
         ),
+        if (_statusError != null && _message == null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _statusError!,
+              style: const TextStyle(color: danger, fontSize: 12),
+            ),
+          ),
         const SizedBox(height: 14),
         Tooltip(
           message: 'Start or stop the live video',
@@ -493,13 +541,42 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
             ),
           ],
           const SizedBox(height: 10),
-          TextField(
-            controller: _wifiSsid,
-            decoration: const InputDecoration(
-              labelText: 'Wi-Fi name',
-              border: OutlineInputBorder(),
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _wifiSsid,
+                  decoration: const InputDecoration(
+                    labelText: 'Wi-Fi name',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Tooltip(
+                message: 'List the Wi-Fi networks this phone can see',
+                child: OutlinedButton(
+                  onPressed: _scanningWifi ? null : _scanWifiNetworks,
+                  child: Text(_scanningWifi ? '…' : 'Scan'),
+                ),
+              ),
+            ],
           ),
+          for (final n in _wifiNetworks)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => setState(() {
+                  _wifiSsid.text = '${n['ssid']}';
+                  _wifiNetworks = [];
+                }),
+                icon: Icon(
+                  n['secure'] == true ? Icons.lock_outline : Icons.lock_open,
+                  size: 16,
+                ),
+                label: Text('${n['ssid']}', style: const TextStyle(fontSize: 13)),
+              ),
+            ),
           const SizedBox(height: 8),
           TextField(
             controller: _wifiPass,
@@ -583,18 +660,54 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
         _bleStatus = 'Ready. Type your Wi-Fi name and password.';
       });
       _ble.networkUpdates.listen((json) {
+        if (!mounted) return;
         final ip = BleCamera.ipFromJson(json);
-        if (ip != null && mounted) {
+        final error = BleCamera.errorFromJson(json);
+        if (ip != null) {
           setState(() {
             _host.text = ip;
             _bleStatus = 'Joined. Camera is at $ip';
           });
           _saveSettings();
           _startStatusPolling();
+        } else if (error != null) {
+          setState(() => _bleStatus = 'The camera says: $error');
+        } else if (BleCamera.joiningFromJson(json)) {
+          setState(() => _bleStatus = 'Camera is joining your Wi-Fi…');
         }
       });
     } catch (e) {
       setState(() => _bleStatus = 'Could not connect: $e');
+    }
+  }
+
+  /// Shows the Wi-Fi names this phone can see, so the user taps one instead of
+  /// typing it. Android needs the location permission for this list.
+  Future<void> _scanWifiNetworks() async {
+    setState(() {
+      _scanningWifi = true;
+      _wifiNetworks = [];
+    });
+    try {
+      if (!await Permission.locationWhenInUse.isGranted) {
+        final status = await Permission.locationWhenInUse.request();
+        if (!status.isGranted) {
+          _say('Allow Location to list Wi-Fi networks.', isError: true);
+          return;
+        }
+      }
+      final list = await _saveChannel.invokeListMethod<Map<dynamic, dynamic>>('scanWifi');
+      if (!mounted) return;
+      setState(() {
+        _wifiNetworks = (list ?? []).map((e) => e.cast<String, dynamic>()).toList();
+      });
+      if (_wifiNetworks.isEmpty) {
+        _say('No networks listed. Turn Location on and tap Scan again.', isError: true);
+      }
+    } on PlatformException catch (e) {
+      _say(e.message ?? 'The Wi-Fi scan failed.', isError: true);
+    } finally {
+      if (mounted) setState(() => _scanningWifi = false);
     }
   }
 
@@ -607,6 +720,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
     try {
       await _ble.sendWifi(_wifiSsid.text.trim(), _wifiPass.text);
       setState(() => _bleStatus = 'Sent. The camera is joining…');
+      await _useWifi();
     } catch (e) {
       setState(() => _bleStatus = 'Send failed: $e');
     }

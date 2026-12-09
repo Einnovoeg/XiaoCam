@@ -69,11 +69,17 @@ class BleCamera {
     await FlutterBluePlus.stopScan();
     final sub = FlutterBluePlus.onScanResults.listen((results) {
       for (final r in results) {
-        onResult(r);
+        // Filter on this side, not in the scan itself. The camera did not always
+        // put its service UUID in the advertising packet, and a scan filtered on
+        // that UUID then found nothing at all, even with the camera a metre away.
+        final name = '${r.device.platformName} ${r.advertisementData.advName}'
+            .toLowerCase();
+        final hasService = r.advertisementData.serviceUuids.contains(serviceUuid);
+        if (hasService || name.contains('xiaocam')) onResult(r);
       }
     });
     try {
-      await FlutterBluePlus.startScan(withServices: [serviceUuid], timeout: timeout);
+      await FlutterBluePlus.startScan(timeout: timeout);
     } finally {
       // startScan returns when the timeout ends on some versions, immediately on
       // others, so wait out the window and then stop explicitly.
@@ -123,6 +129,28 @@ class BleCamera {
       } catch (_) {
         // A failed first read is fine: notifications carry the same JSON.
       }
+    }
+  }
+
+  /// Why the last join failed, as the camera reports it, or null.
+  static String? errorFromJson(String? json) {
+    if (json == null || !json.startsWith('{')) return null;
+    try {
+      final map = jsonDecode(json) as Map<String, dynamic>;
+      final text = (map['error'] ?? '') as String;
+      return text.isEmpty ? null : text;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// True while the camera is trying the details it was given.
+  static bool joiningFromJson(String? json) {
+    if (json == null || !json.startsWith('{')) return false;
+    try {
+      return (jsonDecode(json) as Map<String, dynamic>)['joining'] == true;
+    } catch (_) {
+      return false;
     }
   }
 

@@ -613,6 +613,92 @@ class TriggerWriteCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+// =========================
+// Joining a Wi-Fi network
+// =========================
+
+// Reason code of the last failed station attempt, straight from the Wi-Fi
+// driver. 2 = AUTH_EXPIRE (usually a wrong password), 15 = 4WAY_HANDSHAKE_TIMEOUT
+// (wrong password or an AP that rejects PMF), 201 = NO_AP_FOUND. The serial log
+// and the app both read this, so a failed setup says why instead of nothing.
+static volatile int g_lastDiscReason = 0;
+static volatile bool g_joinInProgress = false;
+static String g_joinError;
+
+// Tries every security mode a home router may use, in order, and stops at the
+// first that works. The order matters: WPA3-only access points reject a plain
+// WPA2 attempt with AUTH_EXPIRE, and older WPA2 access points reject a WPA3
+// attempt the same way, so one single mode cannot serve both.
+static bool joinNetwork(const String &ssid, const String &pass, const char *tag) {
+  if (ssid.length() == 0) return false;
+
+  struct Attempt {
+    wifi_auth_mode_t auth;
+    bool pmfRequired;
+    const char *label;
+  };
+  static const Attempt attempts[] = {
+    {WIFI_AUTH_WPA3_PSK, true,  "WPA3-SAE, protected frames required"},
+    {WIFI_AUTH_WPA3_PSK, false, "WPA3-SAE, protected frames optional"},
+    {WIFI_AUTH_WPA2_PSK, false, "WPA2-PSK, protected frames optional"},
+    {WIFI_AUTH_WPA2_PSK, true,  "WPA2-PSK, protected frames required"},
+    {WIFI_AUTH_OPEN,     false, "open network"},
+  };
+
+  g_joinInProgress = true;
+  g_joinError = "";
+
+  for (const Attempt &a : attempts) {
+    // An open network is only tried when no password was given, and a password
+    // is never sent to an open network.
+    if (a.auth == WIFI_AUTH_OPEN && pass.length() > 0) continue;
+
+    g_lastDiscReason = 0;
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    wifi_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strncpy((char *)cfg.sta.ssid, ssid.c_str(), sizeof(cfg.sta.ssid) - 1);
+    strncpy((char *)cfg.sta.password, pass.c_str(), sizeof(cfg.sta.password) - 1);
+    cfg.sta.threshold.authmode = a.auth;
+    cfg.sta.pmf_cfg.capable = true;
+    cfg.sta.pmf_cfg.required = a.pmfRequired;
+    cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;   // accept both SAE hash methods
+
+    Serial.printf("[wifi] trying '%s' as %s", ssid.c_str(), a.label);
+    esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (e != ESP_OK) {
+      Serial.printf(" -> set_config=0x%x\n", e);
+      continue;
+    }
+    e = esp_wifi_connect();
+    if (e != ESP_OK) {
+      Serial.printf(" -> connect=0x%x\n", e);
+      continue;
+    }
+
+    // 8 s is enough for a home router; the whole sweep still fits in ~40 s.
+    const uint32_t t0 = millis();
+    while (millis() - t0 < 8000) {
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf(" -> joined, IP %s\n", WiFi.localIP().toString().c_str());
+        g_joinInProgress = false;
+        Serial.printf("[%s] joined '%s' at %s\n", tag, ssid.c_str(),
+                      WiFi.localIP().toString().c_str());
+        return true;
+      }
+      vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    Serial.printf(" -> failed (reason %d)\n", (int)g_lastDiscReason);
+  }
+
+  g_joinInProgress = false;
+  g_joinError = String("Could not join '") + ssid + "' (reason " + String((int)g_lastDiscReason) + ")";
+  Serial.printf("[%s] %s\n", tag, g_joinError.c_str());
+  return false;
+}
+
 // Join the network the app just sent. Runs in its own task: WiFi.begin() and the
 // wait for an address would otherwise block the BLE stack.
 static void bleJoinTask(void *arg) {
@@ -627,14 +713,12 @@ static void bleJoinTask(void *arg) {
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP_STA);   // keep the access point up while joining
-  WiFi.begin(ssid.c_str(), pass.c_str());
+  vTaskDelay(pdMS_TO_TICKS(100));
 
-  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; ++i) vTaskDelay(pdMS_TO_TICKS(500));
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("[ble] joined '%s' at %s\n", ssid.c_str(), WiFi.localIP().toString().c_str());
+  if (joinNetwork(ssid, pass, "ble")) {
+    g_apMode = false;       // station is the primary link now
   } else {
-    Serial.printf("[ble] could not join '%s'; access point stays up\n", ssid.c_str());
+    Serial.println("[ble] access point stays up for another try");
   }
   g_bleSsid = "";   // do not keep the name longer than needed
   vTaskDelete(NULL);
@@ -2286,6 +2370,16 @@ static void saveHardwareConfig() {
 // 16 samples with a short gap: one ADC reading is noisy, and the gap keeps the
 // ESP32 ADC from averaging correlated samples.
 static bool readBattery(uint32_t *batteryMv, uint8_t *percent) {
+  // First call: make the pin an analog input, then set the 0-3.1 V range.
+  // analogReadMilliVolts() is what configures the ADC channel.
+  static bool configured = false;
+  if (!configured) {
+    pinMode(g_batPin, INPUT);
+    (void)analogReadMilliVolts(g_batPin);
+    analogSetPinAttenuation(g_batPin, ADC_11db);
+    configured = true;
+  }
+
   uint32_t sum = 0;
   for (int i = 0; i < 16; ++i) {
     sum += analogReadMilliVolts(g_batPin);
@@ -2350,6 +2444,7 @@ static esp_err_t power_handler(httpd_req_t *req) {
       g_batRatio = r;
     }
     saveHardwareConfig();
+    (void)analogReadMilliVolts(g_batPin);   // configure the new pin as an input
     analogSetPinAttenuation(g_batPin, ADC_11db);
   }
 
@@ -4185,6 +4280,14 @@ void setup() {
     savedPass = prefs.getString("pass", "");
     prefs.end();
   }
+  // Every station disconnect goes through here, so the join code can print the
+  // driver's reason (wrong password, no access point, protected-frame mismatch).
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      g_lastDiscReason = info.wifi_sta_disconnected.reason;
+    }
+  });
+
   const bool haveCreds = savedSsid.length() > 0;
   if (haveCreds) {
     g_ssid = savedSsid;
@@ -4210,13 +4313,13 @@ void setup() {
   }
 
   if (g_bleEnabled) {
-    // BLEDevice::init() must run before getServer(); without it the server
-    // pointer is null and createService() dereferences it, panicking on boot.
     BLEDevice::init("XiaoCam");
     BLEDevice::setPower(ESP_PWR_LVL_P9);
 
-    // Setup BLE GATT service for phone connectivity (before advertising)
-    BLEServer* pServer = BLEDevice::getServer();
+    // createServer() must be called explicitly. On the real board getServer()
+    // returned null right after init(), which silently disabled BLE: the log
+    // said "BLE server unavailable" and no phone could find the camera.
+    BLEServer* pServer = BLEDevice::createServer();
     if (!pServer) {
       Serial.println("ERROR: BLE server unavailable; continuing without BLE");
       g_bleEnabled = false;
@@ -4285,6 +4388,12 @@ void setup() {
 
     BLEAdvertising* adv = BLEDevice::getAdvertising();
     adv->setScanResponse(true);
+    // The service UUID must be in the advertising packet. Without it a phone
+    // that filters its scan on the XiaoCam service finds nothing at all, which
+    // is exactly what happened before: the camera advertised, the app saw no
+    // device. The name goes in too, so the scan list is readable.
+    adv->addServiceUUID(BLEUUID(XIAO_SERVICE_UUID));
+    adv->setName(AP_SSID);
     BLEDevice::startAdvertising();
     Serial.printf("BLE advertising as 'XiaoCam' (%s)\n",
                   BLEDevice::getAddress().toString().c_str());
@@ -4313,7 +4422,9 @@ void setup() {
   // Hardware extras: battery divider pin, button map and I2C pins.
   loadHardwareConfig();
   analogReadResolution(12);
-  analogSetPinAttenuation(g_batPin, ADC_11db);   // 0-3.1 V at the ADC pin
+  // The attenuation is set on the first battery read instead: configuring it
+  // here, before the pin is an analog input, logs "Pin is not configured as
+  // analog channel" on the real board.
 
   // ---- Then try to join the saved network, without blocking the AP/UI ----
   if (haveCreds) {
@@ -4412,6 +4523,21 @@ static void staConnectTask(void* arg) {
   vTaskDelay(pdMS_TO_TICKS(100));
   WiFi.setAutoReconnect(false);
 
+  if (joinNetwork(g_ssid, g_pass, "boot")) {
+    g_apMode = false;   // station is now the primary link (AP stays up for setup)
+  } else {
+    Serial.println("Join failed - staying in setup AP mode.");
+    esp_wifi_disconnect();
+    wifi_config_t blank;
+    memset(&blank, 0, sizeof(blank));
+    esp_wifi_set_config(WIFI_IF_STA, &blank);
+  }
+
+  vTaskDelete(NULL);
+}
+
+#if 0  // replaced by joinNetwork() above; kept out of the build on purpose
+static void oldJoinCode() {
   auto tryJoin = [](wifi_auth_mode_t auth, bool pmfRequired, uint32_t ms) -> bool {
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(200));
@@ -4459,8 +4585,8 @@ static void staConnectTask(void* arg) {
     esp_wifi_set_config(WIFI_IF_STA, &blank);
   }
 
-  vTaskDelete(NULL);
 }
+#endif
 
 void loop() {
   const uint32_t now = millis();
@@ -4519,15 +4645,21 @@ void loop() {
     // Network state for the app: it polls this until it sees an address, then
     // switches from Bluetooth to HTTP.
     if (pNetChar) {
-      char net[192];
+      // The app reads this over Bluetooth. "joining" lets it keep waiting, and
+      // "error" tells the user why the last attempt failed instead of leaving
+      // them with a password field and no answer.
+      char net[320];
       const bool sta = (WiFi.status() == WL_CONNECTED) && !g_apMode;
       snprintf(net, sizeof(net),
-               "{\"mode\":\"%s\",\"ip\":\"%s\",\"connected\":%s,\"ssid\":\"%s\",\"rssi\":%d}",
+               "{\"mode\":\"%s\",\"ip\":\"%s\",\"connected\":%s,\"ssid\":\"%s\","
+               "\"rssi\":%d,\"joining\":%s,\"error\":\"%s\"}",
                sta ? "sta" : "ap",
                sta ? WiFi.localIP().toString().c_str() : WiFi.softAPIP().toString().c_str(),
                sta ? "true" : "false",
                WiFi.SSID().c_str(),
-               sta ? WiFi.RSSI() : 0);
+               sta ? WiFi.RSSI() : 0,
+               g_joinInProgress ? "true" : "false",
+               sta ? "" : g_joinError.c_str());
       pNetChar->setValue(net);
       pNetChar->notify();
     }
