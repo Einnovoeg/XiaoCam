@@ -22,6 +22,10 @@ from a phone with no cable and no app.
 - Protects one clip from being overwritten
 - Downloads a whole clip as a `.tar` file with one click
 - Single JPEG still from `/capture` for apps, with or without an SD card
+- **Detects the fitted camera at boot.** It reads the sensor ID and probes the
+  driver for the largest frame size that really works, then offers only those
+  sizes in the UI. Swap an OV2640 for an OV3660 or OV5640 and it adapts without
+  a new build.
 
 **Web interface**
 
@@ -36,7 +40,7 @@ from a phone with no cable and no app.
 
 | Setting | Values |
 |---|---|
-| Resolution | UXGA 2048×1536 down to QQVGA 160×120 |
+| Resolution | QQVGA 160×120 up to 5MP 2592×1944, limited to what the fitted sensor supports |
 | JPEG quality | 10 (best) to 63 (smallest) |
 | Motion threshold | 5 (most sensitive) to 40 (least sensitive) |
 | Frame interval | 10 ms to 5000 ms |
@@ -68,6 +72,27 @@ lens correction / downsize / mirror / flip / colour bar switches.
 - Path checks block `../` traversal on `/file` and `/download`
 - Access point password is a fixed default: change it in the source before you
   use the camera outside your own home
+
+**Camera detection**
+
+At boot the firmware reads `sensor->id.PID` and probes `set_framesize()` from the
+largest mode down. The first size the driver accepts is the real limit of the
+fitted module. The result is printed on the serial console, for example:
+
+```
+[cap] sensor OV5640 (PID 0x5640) psram=yes, top mode 5MP 2592x1944 (index 13 of 0-13)
+```
+
+| Sensor | Largest mode |
+|---|---|
+| OV2640 | UXGA 1600×1200 |
+| OV3660 | QXGA 2048×1536 |
+| OV5640 | 5MP 2592×1944 |
+| unknown | whatever the probe finds, VGA when it finds nothing |
+
+If a stored resolution is too large for the camera that is fitted, the firmware
+falls back to VGA and saves that, so an old setting cannot break the picture.
+Without PSRAM the list is capped at SVGA, as in the CameraWebServer example.
 
 **Bluetooth (BLE)**
 
@@ -158,7 +183,7 @@ console (115200 baud) — the IP address is printed at boot.
 | `/control?action=motion_toggle` | GET | Motion detection on or off |
 | `/control?action=motion_threshold&value=N` | GET | Set the motion threshold (1–80) |
 | `/control?var=NAME&val=N` | GET | Set one image control (see `/sensor`) |
-| `/sensor` | GET | JSON: every current setting |
+| `/sensor` | GET | JSON: every setting, the sensor model, and the resolutions it supports |
 | `/settings?...` | GET/POST | Save camera settings (see below) |
 | `/capture?save=0\|1` | GET | One JPEG frame |
 | `/stream` | GET | MJPEG stream |

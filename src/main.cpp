@@ -180,13 +180,154 @@ static BLECharacteristic* pTriggerChar = nullptr;
 // Application settings (persisted in NVS)
 
 static bool g_motionEnabled = true;
-static uint8_t g_resolutionIndex = 5;   // VGA (640x480) index (0-8)
+static uint8_t g_resolutionIndex = 3;   // VGA (640x480) index in the list above
 static uint8_t g_qualityIndex = 3;     // Quality 15 (index 3, range 10-63)
 static uint8_t g_motionThreshIndex = 3; // Motion threshold 18 (index 3, range 5-40)
 static uint16_t g_frameIntervalMs = 100; // Frame interval in ms (10-5000)
 static bool g_bleEnabled = true;        // BLE radio on/off toggle
 static bool g_snapshotSaveEnabled = true; // Save still captures to SD if available
 static uint16_t g_clipDurationSec = 60;   // length of one clip folder, in seconds
+static bool g_haveStoredTuning = false;   // true when NVS holds a valid tuning block
+
+// Resolution list, smallest first.
+//
+// Sizes come from esp32-camera's framesize_t. The old list labelled SXGA as
+// 1600x1200, but SXGA is 1280x1024 and 1600x1200 is UXGA. The list also stopped
+// at 2048x1536, below what the newer boards can do: Seeed now ships the Sense
+// with an OV5640 (2592x1944), earlier boards had an OV3660 (2048x1536) or an
+// OV2640 (1600x1200).
+//
+// The list is versioned in NVS (key "resVer"). Version 1 stored indices 0-8 in
+// the old order, so loadAppSettingsFromNVS() maps them onto the new list.
+static const framesize_t CAMERA_FRAMESIZE_OPTIONS[] = {
+  FRAMESIZE_QQVGA,  // 0:  160x120
+  FRAMESIZE_HQVGA,  // 1:  240x176
+  FRAMESIZE_QVGA,   // 2:  320x240
+  FRAMESIZE_VGA,    // 3:  640x480  (default)
+  FRAMESIZE_SVGA,   // 4:  800x600
+  FRAMESIZE_XGA,    // 5: 1024x768
+  FRAMESIZE_HD,     // 6: 1280x720
+  FRAMESIZE_SXGA,   // 7: 1280x1024
+  FRAMESIZE_UXGA,   // 8: 1600x1200  OV2640 limit
+  FRAMESIZE_QXGA,   // 9: 2048x1536  OV3660 limit
+  FRAMESIZE_FHD,    // 10: 1920x1080
+  FRAMESIZE_QHD,    // 11: 2560x1440
+  FRAMESIZE_QSXGA,  // 12: 2560x1920
+  FRAMESIZE_5MP     // 13: 2592x1944  OV5640 limit
+};
+#define CAMERA_RES_COUNT (sizeof(CAMERA_FRAMESIZE_OPTIONS) / sizeof(CAMERA_FRAMESIZE_OPTIONS[0]))
+
+// Labels for the same indices. The UI reads these from /sensor, so the labels
+// can never drift away from the driver's enum.
+static const char* const CAMERA_FRAMESIZE_LABELS[] = {
+  "QQVGA 160x120",  "HQVGA 240x176", "QVGA 320x240",  "VGA 640x480",
+  "SVGA 800x600",   "XGA 1024x768",  "HD 1280x720",   "SXGA 1280x1024",
+  "UXGA 1600x1200", "QXGA 2048x1536","FHD 1920x1080", "QHD 2560x1440",
+  "QSXGA 2560x1920","5MP 2592x1944"
+};
+static_assert(sizeof(CAMERA_FRAMESIZE_LABELS) / sizeof(CAMERA_FRAMESIZE_LABELS[0]) ==
+              CAMERA_RES_COUNT, "resolution labels must match the option list");
+
+// ---------------------------------------------------------------------------
+// Camera capability detection
+// ---------------------------------------------------------------------------
+// The Sense board has shipped with three sensors: OV2640 (1600x1200), OV3660
+// (2048x1536) and now OV5640 (2592x1944). The camera module plugs into a
+// connector and can be swapped, so the firmware must not assume one model.
+//
+// At boot we do two things:
+//   1. read the sensor ID (PID) and name it, and
+//   2. ask the driver for its largest working frame size by trying each size
+//      from the biggest down. set_framesize() returns non-zero when the sensor
+//      does not support a size, so this also works for an unknown future sensor
+//      that nobody has hardcoded here.
+//
+// The result is cached in g_caps and used by the settings code and /sensor.
+struct SensorCaps {
+  uint16_t    pid;          // sensor ID from the driver
+  const char* name;         // human-readable model
+  uint8_t     maxResIndex;  // highest working index in CAMERA_FRAMESIZE_OPTIONS[]
+  bool        psram;        // PSRAM present (needed for the big modes)
+  bool        probed;       // true once detection has run
+};
+static SensorCaps g_caps = { 0, "unknown", 3, false, false };
+
+static const char* sensorNameByPid(uint16_t pid) {
+  switch (pid) {
+    case OV5640_PID: return "OV5640";
+    case OV3660_PID: return "OV3660";
+    case OV2640_PID: return "OV2640";
+    default:         return "unknown";
+  }
+}
+
+static const char* sensorName() {
+  if (g_caps.probed) return g_caps.name;
+  sensor_t* s = esp_camera_sensor_get();
+  return s ? sensorNameByPid(s->id.PID) : "unknown";
+}
+
+// Highest usable resolution index. Uses the boot-time probe when it has run,
+// and otherwise falls back to the known limits of each sensor model.
+static uint8_t sensorMaxResIndex() {
+  if (g_caps.probed) return g_caps.maxResIndex;
+  sensor_t* s = esp_camera_sensor_get();
+  if (!s) return 3;  // VGA
+  switch (s->id.PID) {
+    case OV5640_PID: return 13;  // 2592x1944
+    case OV3660_PID: return 9;   // 2048x1536
+    case OV2640_PID: return 8;   // 1600x1200
+    default:         return 3;   // VGA until probed
+  }
+}
+
+// Run once after esp_camera_init(). Leaves the sensor at VGA so the first
+// frames come quickly, then the stored settings are applied on top.
+static void detectCameraCapabilities() {
+  sensor_t* s = esp_camera_sensor_get();
+  g_caps.psram = psramFound();
+
+  if (!s) {
+    g_caps.name = "none";
+    g_caps.maxResIndex = 3;
+    g_caps.probed = true;
+    Serial.println("[cap] no sensor reported by the driver");
+    return;
+  }
+
+  g_caps.pid  = s->id.PID;
+  g_caps.name = sensorNameByPid(s->id.PID);
+
+  // Probe from the largest size down to QQVGA. The first size the driver
+  // accepts is the real limit of the fitted camera.
+  int highest = 0;
+  for (int i = (int)CAMERA_RES_COUNT - 1; i >= 0; i--) {
+    if (s->set_framesize(s, CAMERA_FRAMESIZE_OPTIONS[i]) == 0) {
+      highest = i;
+      break;
+    }
+  }
+
+  // Without PSRAM the large modes have nowhere to live; the CameraWebServer
+  // example caps at SVGA in that case. Treat SVGA as the limit here too.
+  if (!g_caps.psram && highest > 4) highest = 4;
+
+  g_caps.maxResIndex = (uint8_t)highest;
+  g_caps.probed      = true;
+
+  // Back to VGA after probing so startup is fast and memory is predictable.
+  s->set_framesize(s, CAMERA_FRAMESIZE_OPTIONS[3]);
+
+  Serial.printf("[cap] sensor %s (PID 0x%04X) psram=%s, top mode %s (index %u of 0-%u)\n",
+                g_caps.name, (unsigned)g_caps.pid, g_caps.psram ? "yes" : "no",
+                CAMERA_FRAMESIZE_LABELS[g_caps.maxResIndex],
+                (unsigned)g_caps.maxResIndex, (unsigned)(CAMERA_RES_COUNT - 1));
+}
+
+// Keep the stored resolution inside what the fitted sensor can do.
+static void clampResolutionToSensor() {
+  if (g_resolutionIndex > sensorMaxResIndex()) g_resolutionIndex = 3;  // VGA
+}
 
 // ---------------------------------------------------------------------------
 // Image / sensor tuning
@@ -240,18 +381,6 @@ static const uint8_t  MAX_CLIPS          = 10;             // keep last N clip f
 // Camera settings (normal mode: stream + record JPEG)
 static const framesize_t CAMERA_FRAMESIZE = FRAMESIZE_VGA; // 640x480
 
-// Camera option arrays for settings
-static const framesize_t CAMERA_FRAMESIZE_OPTIONS[] = {
-  FRAMESIZE_UXGA,  // 0: 2048x1536
-  FRAMESIZE_SXGA,  // 1: 1600x1200
-  FRAMESIZE_HD,    // 2: 1280x720
-  FRAMESIZE_XGA,   // 3: 1024x720
-  FRAMESIZE_SVGA,  // 4: 800x600
-  FRAMESIZE_VGA,   // 5: 640x480
-  FRAMESIZE_HQVGA, // 6: 400x300
-  FRAMESIZE_QVGA,  // 7: 320x240
-  FRAMESIZE_QQVGA  // 8: 160x120
-};
 
 static const int CAMERA_QUALITY_OPTIONS[] = {
   10, 11, 12, 15, 18, 25, 35, 50, 63  // 9 options, index 0-8
@@ -260,9 +389,6 @@ static const int CAMERA_QUALITY_OPTIONS[] = {
 static const int CAMERA_MOTION_THRESHOLD_OPTIONS[] = {
   5, 10, 15, 18, 20, 25, 30, 35, 40  // 9 options, index 0-8
 };
-// Available: FRAMESIZE_QQVGA(160x120)=10, FRAMESIZE_QVGA(320x240)=9, FRAMESIZE_HQVGA(400x300)=8,
-//             FRAMESIZE_VGA(640x480)=6, FRAMESIZE_SVGA(800x600)=5, FRAMESIZE_XGA(1024x720)=4,
-//             FRAMESIZE_HD(1280x720)=3, FRAMESIZE_SXGA(1600x1200)=2, FRAMESIZE_UXGA(2048x1536)=1
 static const int CAMERA_JPEG_QUALITY      = 15;             // 10-63 (lower=better), default 15
 // Typical: 15-20 for outdoor, 10-12 for low-light
 static const int CAMERA_FB_COUNT          = 2;
@@ -643,7 +769,7 @@ static bool setSensorVar(const char* var, long val) {
   SensorSettings& c = g_sensor;
 
   if (!strcmp(var, "framesize")) {
-    g_resolutionIndex = (uint8_t)clampLong(val, 0, 8);
+    g_resolutionIndex = (uint8_t)clampLong(val, 0, (long)sensorMaxResIndex());
     return true;
   }
   if (!strcmp(var, "quality")) {
@@ -835,6 +961,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin:0 0 14px}
   .panel h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin:0 0 10px;font-weight:600}
+  .panel h2 span{color:var(--amber);text-transform:none;letter-spacing:0;font-weight:500}
 
   /* Live view with viewfinder corners. */
   .view{position:relative;background:#000;border-radius:var(--r);overflow:hidden;border:1px solid var(--line)}
@@ -940,7 +1067,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   </section>
 
   <section class="panel">
-    <h2>Camera</h2>
+    <h2>Camera <span id="sensorName"></span></h2>
     <div class="fields" id="appSettings"></div>
     <div class="checks" id="appToggles"></div>
     <div class="bar">
@@ -1163,9 +1290,23 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     });
   }
 
+  // Replace the resolution choices with the ones the fitted sensor reports, so
+  // the page cannot offer a mode the sensor does not support.
+  function applyResolutionOptions(){
+    const list = current.resolutions;
+    if (!Array.isArray(list) || !list.length) return;
+    const sel = $("app_resolutionIndex");
+    if (!sel) return;
+    sel.innerHTML = list.map(function(label, i){
+      return '<option value="' + i + '">' + label + '</option>';
+    }).join("");
+  }
+
   async function loadSettings(){
     try{
       current = await (await api("/sensor")).json();
+      applyResolutionOptions();
+      $("sensorName").textContent = current.sensor ? "· " + current.sensor : "";
       applyToForm();
     }catch(e){
       say("Could not read the settings. " + e.message, "err");
@@ -1756,6 +1897,7 @@ static const char SETUP_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   p.sub{color:var(--dim);margin:0 0 16px;font-size:13px}
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 0 14px}
   .panel h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin:0 0 10px;font-weight:600}
+  .panel h2 span{color:var(--amber);text-transform:none;letter-spacing:0;font-weight:500}
   label{display:block;font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);margin:12px 0 5px}
   input{width:100%;min-height:44px;font:inherit;font-size:15px;padding:10px 12px;border-radius:10px;
     border:1px solid var(--line);background:var(--panel2);color:var(--ink)}
@@ -2078,10 +2220,10 @@ static esp_err_t settings_handler(httpd_req_t *req) {
       g_motionEnabled = (atoi(value) != 0);
     }
 
-    // Resolution index (0-8)
+    // Resolution index (0 up to what the fitted sensor supports)
     if (httpd_query_key_value(buf, "resolutionIndex", value, sizeof(value)) == ESP_OK) {
       int idx = atoi(value);
-      if (idx >= 0 && idx <= 8) g_resolutionIndex = (uint8_t)idx;
+      if (idx >= 0 && idx <= (int)sensorMaxResIndex()) g_resolutionIndex = (uint8_t)idx;
     }
 
     // Quality index (0-8, maps to 10-63)
@@ -2158,6 +2300,7 @@ static void saveAppSettingsToNVS() {
   prefs.putBool("bleEnabled", g_bleEnabled);
   prefs.putBool("snapSave", g_snapshotSaveEnabled);
   prefs.putUShort("clipSecs", g_clipDurationSec);
+  prefs.putUChar("resVer", 2);  // current resolution-list version
 
   SensorBlob blob;
   blob.magic = SENSOR_BLOB_MAGIC;
@@ -2172,8 +2315,16 @@ static void loadAppSettingsFromNVS() {
   Preferences prefs;
   prefs.begin("xicamcfg", true);  // read-only
   g_motionEnabled = prefs.getBool("motionEnabled", true);
-  g_resolutionIndex = prefs.getUChar("resolutionIndex", 5);
-  if (g_resolutionIndex > 8) g_resolutionIndex = 5;
+
+  // Resolution list version 1 used a different order (0 = UXGA 2048x1536 ...
+  // 8 = QQVGA). Map those onto the new ascending list so an update keeps the
+  // same picture size instead of jumping to a random one.
+  static const uint8_t OLD_TO_NEW_RES[9] = { 9, 8, 6, 5, 4, 3, 1, 2, 0 };
+  g_resolutionIndex = prefs.getUChar("resolutionIndex", 3);
+  if (prefs.getUChar("resVer", 1) < 2) {
+    g_resolutionIndex = (g_resolutionIndex < 9) ? OLD_TO_NEW_RES[g_resolutionIndex] : 3;
+  }
+  if (g_resolutionIndex >= CAMERA_RES_COUNT) g_resolutionIndex = 3;
   g_qualityIndex = prefs.getUChar("qualityIndex", 3);
   if (g_qualityIndex > 8) g_qualityIndex = 3;
   g_motionThreshIndex = prefs.getUChar("motionThresh", 3);
@@ -2188,9 +2339,10 @@ static void loadAppSettingsFromNVS() {
   // Only adopt the stored tuning block when it matches this build's layout;
   // otherwise keep the struct defaults.
   SensorBlob blob;
-  if (prefs.getBytesLength("sensor") == sizeof(blob) &&
-      prefs.getBytes("sensor", &blob, sizeof(blob)) == sizeof(blob) &&
-      blob.magic == SENSOR_BLOB_MAGIC) {
+  g_haveStoredTuning = (prefs.getBytesLength("sensor") == sizeof(blob) &&
+                        prefs.getBytes("sensor", &blob, sizeof(blob)) == sizeof(blob) &&
+                        blob.magic == SENSOR_BLOB_MAGIC);
+  if (g_haveStoredTuning) {
     g_sensor = blob.s;
   }
 
@@ -2200,7 +2352,29 @@ static void loadAppSettingsFromNVS() {
 // Apply loaded settings to camera hardware
 static void applyCameraSettingsFromNVS() {
   loadAppSettingsFromNVS();
-  // Reconfigure camera with saved settings
+
+  // The OV3660 comes out of reset upside down with strong colours; the
+  // CameraWebServer example corrects that the same way. Only do it when no
+  // tuning block has been stored yet, so a user choice is never overwritten.
+  if (!g_haveStoredTuning) {
+    sensor_t* s0 = esp_camera_sensor_get();
+    if (s0 && s0->id.PID == OV3660_PID) {
+      g_sensor.vflip      = true;
+      g_sensor.brightness = 1;
+      g_sensor.saturation = -2;
+    }
+  }
+
+  // A different camera module may have a lower limit than the stored setting.
+  // Fall back to VGA and save that, so the choice stops being invalid.
+  const uint8_t wantedRes = g_resolutionIndex;
+  clampResolutionToSensor();
+  if (wantedRes != g_resolutionIndex) {
+    Serial.printf("[cap] stored resolution %s does not fit %s; using %s\n",
+                  CAMERA_FRAMESIZE_LABELS[wantedRes], sensorName(),
+                  CAMERA_FRAMESIZE_LABELS[g_resolutionIndex]);
+    saveAppSettingsToNVS();
+  }
   MOTION_THRESHOLD = CAMERA_MOTION_THRESHOLD_OPTIONS[g_motionThreshIndex];
   sensor_t* s = esp_camera_sensor_get();
   if (s) {
@@ -2208,6 +2382,9 @@ static void applyCameraSettingsFromNVS() {
                   CAMERA_QUALITY_OPTIONS[g_qualityIndex]);
     applySensorSettings(s);
   }
+  Serial.printf("Sensor %s, resolution %s (index %u, highest allowed %u)\n",
+                sensorName(), CAMERA_FRAMESIZE_LABELS[g_resolutionIndex],
+                (unsigned)g_resolutionIndex, (unsigned)sensorMaxResIndex());
 }
 
 // =========================
@@ -2295,6 +2472,19 @@ static esp_err_t sensor_handler(httpd_req_t *req) {
   j += ",\"bleEnabled\":"        + String(g_bleEnabled ? 1 : 0);
   j += ",\"snapshotSave\":"      + String(g_snapshotSaveEnabled ? 1 : 0);
   j += ",\"clipSeconds\":"       + String(g_clipDurationSec);
+  // Sensor facts travel with the settings so the page never offers a size the
+  // fitted sensor cannot produce.
+  j += ",\"sensor\":\""          + String(sensorName()) + "\"";
+  j += ",\"resMax\":"            + String(sensorMaxResIndex());
+  j += ",\"psram\":"             + String(g_caps.psram ? 1 : 0);
+  j += ",\"sensorPid\":"         + String(g_caps.pid);
+  j += ",\"resolutions\":[";
+  const uint8_t resMax = sensorMaxResIndex();
+  for (uint8_t i = 0; i <= resMax && i < CAMERA_RES_COUNT; i++) {
+    if (i) j += ",";
+    j += "\"" + String(CAMERA_FRAMESIZE_LABELS[i]) + "\"";
+  }
+  j += "]";
   j += ",\"brightness\":"        + String(c.brightness);
   j += ",\"contrast\":"          + String(c.contrast);
   j += ",\"saturation\":"        + String(c.saturation);
@@ -2496,6 +2686,9 @@ void setup() {
     while (true) delay(1000);
   }
   Serial.println("Camera initialized.");
+
+  // Ask the fitted camera what it can do before any setting is applied.
+  detectCameraCapabilities();
 
   // ---- Credentials ----
   Preferences prefs;
