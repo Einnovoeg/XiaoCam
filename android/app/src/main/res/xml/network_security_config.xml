@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The XIAO serves plain HTTP, which Android blocks by default from API 28.
+
+  Cleartext is enabled globally rather than pinned to a host list because the
+  camera takes a DHCP address on the local network (192.168.1.x, 10.x and so
+  on), and Android's network security config matches host names exactly. It
+  cannot express an address range, so listing "the camera's IP" is not possible.
+  This app is a LAN tool; it is not meant to reach a camera over the internet.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -188,6 +188,12 @@ static BLECharacteristic* pMotionChar = nullptr;
 static BLECharacteristic* pClipChar = nullptr;
 static BLECharacteristic* pTriggerChar = nullptr;
   static BLECharacteristic* pInfoChar = nullptr;
+// Wi-Fi handover for the phone app: the app writes the network name and the
+// password over Bluetooth, then reads the IP from the status characteristic.
+static BLECharacteristic* pWifiSsidChar = nullptr;
+static BLECharacteristic* pWifiPassChar = nullptr;
+static BLECharacteristic* pNetChar      = nullptr;
+static String g_bleSsid;   // held between the two writes, then cleared
 
 // Application settings (persisted in NVS)
 
@@ -604,6 +610,62 @@ class TriggerWriteCallbacks : public BLECharacteristicCallbacks {
       startNewClip(nextIdx);
       Serial.println("Capture trigger via BLE");
     }
+  }
+};
+
+// Join the network the app just sent. Runs in its own task: WiFi.begin() and the
+// wait for an address would otherwise block the BLE stack.
+static void bleJoinTask(void *arg) {
+  (void)arg;
+  Preferences prefs;
+  if (!prefs.begin("wificfg", true)) { vTaskDelete(NULL); return; }
+  String ssid = prefs.getString("ssid", "");
+  String pass = prefs.getString("pass", "");
+  prefs.end();
+
+  if (ssid.length() == 0) { vTaskDelete(NULL); return; }
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_AP_STA);   // keep the access point up while joining
+  WiFi.begin(ssid.c_str(), pass.c_str());
+
+  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; ++i) vTaskDelay(pdMS_TO_TICKS(500));
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[ble] joined '%s' at %s\n", ssid.c_str(), WiFi.localIP().toString().c_str());
+  } else {
+    Serial.printf("[ble] could not join '%s'; access point stays up\n", ssid.c_str());
+  }
+  g_bleSsid = "";   // do not keep the name longer than needed
+  vTaskDelete(NULL);
+}
+
+// The app writes the SSID first, then the password. The second write is what
+// starts the join, so a half-typed pair never gets used.
+class WifiSsidCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) override {
+    g_bleSsid = pChar->getValue();
+    Serial.printf("[ble] ssid set (%u chars)\n", (unsigned)g_bleSsid.length());
+  }
+};
+
+class WifiPassCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) override {
+    if (g_bleSsid.length() == 0) {
+      Serial.println("[ble] password without a network name; ignored");
+      return;
+    }
+    const String pass = pChar->getValue();
+
+    Preferences prefs;
+    if (prefs.begin("wificfg", false)) {
+      prefs.putString("ssid", g_bleSsid);
+      prefs.putString("pass", pass);
+      prefs.end();
+    }
+    Serial.printf("[ble] wifi credentials for '%s' (%u-char password)\n",
+                  g_bleSsid.c_str(), (unsigned)pass.length());
+    xTaskCreate(bleJoinTask, "ble_join", 4096, NULL, 1, NULL);
   }
 };
 
@@ -4195,6 +4257,30 @@ void setup() {
   );
   pInfoChar->setValue("XiaoCam ESP32-S3");
 
+  // Wi-Fi handover (app sets up the camera without the web page).
+  static const uint16_t WIFI_SSID_CHAR_UUID = 0xA0A5;
+  pWifiSsidChar = pService->createCharacteristic(
+      BLEUUID(WIFI_SSID_CHAR_UUID),
+      BLECharacteristic::PROPERTY_WRITE
+  );
+  pWifiSsidChar->setValue("");
+  pWifiSsidChar->setCallbacks(new WifiSsidCallbacks());
+
+  static const uint16_t WIFI_PASS_CHAR_UUID = 0xA0A7;
+  pWifiPassChar = pService->createCharacteristic(
+      BLEUUID(WIFI_PASS_CHAR_UUID),
+      BLECharacteristic::PROPERTY_WRITE
+  );
+  pWifiPassChar->setValue("");
+  pWifiPassChar->setCallbacks(new WifiPassCallbacks());
+
+  static const uint16_t NET_CHAR_UUID = 0xA0A6;
+  pNetChar = pService->createCharacteristic(
+      BLEUUID(NET_CHAR_UUID),
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pNetChar->setValue("{\"mode\":\"ap\",\"ip\":\"192.168.4.1\",\"connected\":false}");
+
     pService->start();
 
     BLEAdvertising* adv = BLEDevice::getAdvertising();
@@ -4428,6 +4514,22 @@ void loop() {
 
       pClipChar->setValue(g_recordingEnabled ? "recording" : "idle");
       pClipChar->notify();
+    }
+
+    // Network state for the app: it polls this until it sees an address, then
+    // switches from Bluetooth to HTTP.
+    if (pNetChar) {
+      char net[192];
+      const bool sta = (WiFi.status() == WL_CONNECTED) && !g_apMode;
+      snprintf(net, sizeof(net),
+               "{\"mode\":\"%s\",\"ip\":\"%s\",\"connected\":%s,\"ssid\":\"%s\",\"rssi\":%d}",
+               sta ? "sta" : "ap",
+               sta ? WiFi.localIP().toString().c_str() : WiFi.softAPIP().toString().c_str(),
+               sta ? "true" : "false",
+               WiFi.SSID().c_str(),
+               sta ? WiFi.RSSI() : 0);
+      pNetChar->setValue(net);
+      pNetChar->notify();
     }
   }
 

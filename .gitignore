@@ -21,8 +21,17 @@ sessions*.md
 # Reference copy of the upstream project (not part of this repository)
 Xiao-ESP32-S3-Spy-Cam/
 
-# Unfinished Android client (not published yet)
-android/
+# Android app build output and machine-specific settings
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/captures/
+*.apk
+*.aab
+*.keystore
+*.jks
 
 # Build artifacts
 *.bin
@@ -33,3 +42,5 @@ firmware*.bak
 # Reference sketches kept locally, not part of this project
 CameraWebServer/
 xiao-camera-mic-demo/
+android/.kotlin/
+android/.gradle/
