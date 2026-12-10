@@ -30,7 +30,8 @@ copied into this repository.
 | esp32-camera | Apache-2.0 | https://github.com/espressif/esp32-camera |
 | mbedTLS | Apache-2.0 | https://github.com/Mbed-TLS/mbedtls |
 | FreeRTOS (as shipped in ESP-IDF) | MIT | https://github.com/FreeRTOS/FreeRTOS-Kernel |
-| NimBLE / Bluedroid BLE stacks | Apache-2.0 | https://github.com/espressif/esp-nimble |
+| NimBLE-Arduino (h2zero) | Apache-2.0 | https://github.com/h2zero/NimBLE-Arduino |
+| ESP-NimBLE host (inside NimBLE-Arduino) | Apache-2.0 | https://github.com/espressif/esp-nimble |
 
 Each component keeps its own copyright and licence. Nothing here changes those
 terms. If you redistribute a firmware binary, include the licence texts of the

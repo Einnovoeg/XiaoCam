@@ -5,8 +5,13 @@
 #include <Preferences.h>
 #include <mbedtls/base64.h>
 #include <ESPmDNS.h>
-#include <BLEDevice.h>
-#include <BLEAdvertising.h>
+// Bluetooth: NimBLE instead of the Bluedroid stack that the Arduino core uses
+// by default. Bluedroid took about 79 KB of internal RAM, which left the web
+// server with roughly 5 KB and made every page arrive empty (a white page on a
+// phone). NimBLE needs about a third of that, and the rest goes to the pages,
+// the Wi-Fi join and the camera stream. The BLE* names below still work because
+// NimBLE-Arduino provides them as aliases.
+#include <NimBLEDevice.h>
 #include "esp_http_server.h"
 #include "esp_https_server.h"
 #include <SPI.h>
@@ -454,8 +459,9 @@ static bool           g_httpsActive = false;  // true when port 443 is listening
 static void saveAppSettingsToNVS();
 
 // Number of URI handlers we register (keep in sync with registerHandlers()).
-// 12 pages plus 19 API entries (settings and power take two verbs each).
-#define XIAOCAM_URI_COUNT 33
+// 12 pages, 19 API entries (settings and power take two verbs each) and 9
+// captive-portal probes.
+#define XIAOCAM_URI_COUNT 42
 
 // Set to true once an SD card mounts successfully. When false, the camera
 // and web UI still work; recording/motion are skipped and the /clips and
@@ -600,8 +606,11 @@ static bool startNewClip(uint8_t newIndex) {
 
 // BLE write callback for capture trigger
 class TriggerWriteCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* pChar) override {
-    String value = pChar->getValue();
+  // NimBLE passes the connection info as a second argument; it is not needed
+  // for a simple trigger.
+  void onWrite(BLECharacteristic* pChar, BLEConnInfo& connInfo) override {
+    (void)connInfo;
+    String value = pChar->getValue().c_str();
     if (value.length() > 0) {
       // Write received - trigger a new clip
       uint8_t nextIdx = (g_currentClipIndex + 1) % MAX_CLIPS;
@@ -622,6 +631,12 @@ class TriggerWriteCallbacks : public BLECharacteristicCallbacks {
 static volatile int g_lastDiscReason = 0;
 static volatile bool g_joinInProgress = false;
 static String g_joinError;
+
+// Set once mDNS is running. The name is started only when the camera is a
+// client on a home network: on its own access point the address is always
+// 192.168.4.1, and the 6 KB that mDNS takes are needed for serving pages.
+static bool g_mdnsStarted = false;
+static void startMdns();
 
 // Tries every security mode a home router may use, in order, and stops at the
 // first that works. The order matters: WPA3-only access points reject a plain
@@ -682,6 +697,7 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
       if (WiFi.status() == WL_CONNECTED) {
         Serial.printf(" -> joined at %s\n", WiFi.localIP().toString().c_str());
         g_joinInProgress = false;
+        startMdns();   // the name works on a real network
         return true;
       }
       vTaskDelay(pdMS_TO_TICKS(200));
@@ -725,8 +741,9 @@ static void bleJoinTask(void *arg) {
 // A network name is at most 32 bytes and a password at most 63, so anything
 // longer is refused instead of being cut short without a word.
 class WifiSsidCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* pChar) override {
-    const String value = pChar->getValue();
+  void onWrite(BLECharacteristic* pChar, BLEConnInfo& connInfo) override {
+    (void)connInfo;
+    const String value = pChar->getValue().c_str();
     if (value.length() == 0 || value.length() > 32) {
       Serial.printf("[ble] network name refused (%u bytes)\n", (unsigned)value.length());
       return;
@@ -737,12 +754,13 @@ class WifiSsidCallbacks : public BLECharacteristicCallbacks {
 };
 
 class WifiPassCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* pChar) override {
+  void onWrite(BLECharacteristic* pChar, BLEConnInfo& connInfo) override {
+    (void)connInfo;
     if (g_bleSsid.length() == 0) {
       Serial.println("[ble] password without a network name; ignored");
       return;
     }
-    const String pass = pChar->getValue();
+    const String pass = pChar->getValue().c_str();
     if (pass.length() > 63) {
       Serial.printf("[ble] password refused (%u bytes)\n", (unsigned)pass.length());
       return;
@@ -1288,11 +1306,69 @@ static const char PAGE_FOOT[] PROGMEM = R"rawliteral(
 </script>
 )rawliteral";
 
-// Send the shared top of a page plus its title bar. The home page shows the
-// brand; every other page shows a back arrow to "/".
+// ---------------------------------------------------------------------------
+// Building a page in PSRAM, then sending it with one Content-Length write.
+//
+// The pages were sent with chunked encoding (httpd_resp_sendstr_chunk). On this
+// board that response never arrives: the phone receives the 200 status line and
+// nothing else, which is the blank white page seen in Safari on an iPhone, and
+// the web server task stays blocked so every later request times out too. A
+// plain httpd_resp_send with a Content-Length works (that is how /status and
+// /sensor answer), so pages are now assembled first and sent in one piece.
+//
+// The pieces are collected in PSRAM, of which the board has 8 MB free, instead
+// of internal RAM, of which it has a few KB. The buffer is kept between pages
+// and grows only when a page needs more room.
+// ---------------------------------------------------------------------------
+static char  *g_page      = nullptr;  // page text, allocated in PSRAM
+static size_t g_pageLen   = 0;        // bytes used by the page being built
+static size_t g_pageCap   = 0;        // bytes allocated
+
+// Append bytes to the page under construction.
+static void pageAdd(const char *data, size_t len) {
+  if (!data || len == 0) return;
+  if (g_pageLen + len > g_pageCap) {
+    size_t want = g_pageCap ? g_pageCap : 16384;
+    while (want < g_pageLen + len) want *= 2;
+    if (want > 65536) {   // a page bigger than this is a bug, not a big page
+      Serial.printf("[http] page too large (%u bytes)\n", (unsigned)(g_pageLen + len));
+      return;
+    }
+    char *grown = (char *)ps_realloc(g_page, want);
+    if (!grown) {
+      Serial.printf("[http] page buffer full at %u bytes\n", (unsigned)g_pageLen);
+      return;
+    }
+    g_page = grown;
+    g_pageCap = want;
+  }
+  memcpy(g_page + g_pageLen, data, len);
+  g_pageLen += len;
+}
+
+// Same, for a NUL-terminated string.
+static void pageAddStr(const char *text) {
+  if (text) pageAdd(text, strlen(text));
+}
+
+// Kept as a function so every page handler reads the same as before: the name
+// adds text to the page instead of writing to the socket immediately.
+static bool sendHtmlStr(httpd_req_t *req, const char *html) {
+  (void)req;
+  pageAddStr(html);
+  return true;
+}
+
+// Start a page: shared head, then its title bar. The home page shows the brand;
+// every other page shows a back arrow to "/".
+//
+// Every page request is logged with the free heap, so a page that arrives empty
+// on a phone can be traced to the request that built it.
 static void pageBegin(httpd_req_t *req, const char *title, bool showBack) {
+  Serial.printf("[http] %s heap=%u\n", req->uri, (unsigned)ESP.getFreeHeap());
+  g_pageLen = 0;                     // reuse the buffer for this page
   httpd_resp_set_type(req, "text/html");
-  httpd_resp_sendstr_chunk(req, PAGE_HEAD);
+  pageAddStr(PAGE_HEAD);
   char bar[320];
   if (showBack) {
     snprintf(bar, sizeof(bar),
@@ -1308,15 +1384,28 @@ static void pageBegin(httpd_req_t *req, const char *title, bool showBack) {
              "<span class=\"state\" id=\"pill\"><i></i><span id=\"pilltxt\">Connecting</span></span>"
              "</header>", title);
   }
-  httpd_resp_sendstr_chunk(req, bar);
+  pageAddStr(bar);
 }
 
-// Finish a page: optional page script, shared footer, end of chunked response.
+// Finish a page: optional page script, shared footer, then one write with a
+// Content-Length so the phone knows exactly how much to expect.
 static esp_err_t pageEnd(httpd_req_t *req, const char *script) {
-  if (script && script[0]) httpd_resp_sendstr_chunk(req, script);
-  httpd_resp_sendstr_chunk(req, PAGE_FOOT);
-  httpd_resp_sendstr_chunk(req, NULL);
-  return ESP_OK;
+  if (script && script[0]) pageAddStr(script);
+  pageAddStr(PAGE_FOOT);
+
+  if (!g_page || g_pageLen == 0) {
+    Serial.printf("[http] %s page buffer empty; sending 500\n", req->uri);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Page build failed");
+    return ESP_FAIL;
+  }
+
+  esp_err_t err = httpd_resp_send(req, g_page, g_pageLen);
+  if (err != ESP_OK) {
+    Serial.printf("[http] %s send of %u bytes failed: 0x%x heap=%u\n",
+                  req->uri, (unsigned)g_pageLen, err, (unsigned)ESP.getFreeHeap());
+  }
+  g_pageLen = 0;   // buffer stays allocated for the next page
+  return err;
 }
 
 // ---------------------------------------------------------------------------
@@ -1326,7 +1415,7 @@ static esp_err_t index_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "XiaoCam", false);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <div class="stats">
       <div><b id="st_rec">--</b><span>Recording</span></div>
       <div><b id="st_motion">--</b><span>Motion</span></div>
@@ -1373,7 +1462,7 @@ static esp_err_t index_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -1403,7 +1492,7 @@ static esp_err_t live_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Live view", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <div class="view corners">
       <img id="stream" src="/stream" alt="Live camera view">
       <div id="st">Connecting…</div>
@@ -1427,7 +1516,7 @@ static esp_err_t live_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -1499,7 +1588,7 @@ static esp_err_t camera_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Camera", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <h2>Picture and recording <span id="sensorName"></span></h2>
     <div class="fields" id="appSettings"></div>
     <div class="checks" id="appToggles"></div>
@@ -1510,7 +1599,7 @@ static esp_err_t camera_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -1598,7 +1687,7 @@ static esp_err_t tuning_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Image tuning", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <h2>Picture controls</h2>
     <div id="tuneSliders"></div>
     <div class="checks" id="tuneToggles"></div>
@@ -1609,7 +1698,7 @@ static esp_err_t tuning_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -1717,7 +1806,7 @@ static esp_err_t still_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Capture", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <h2>One picture</h2>
     <p class="sub">The camera takes one JPEG frame and sends it to this device. Your browser saves it in Downloads. An SD card is not needed.</p>
     <div class="bar-buttons">
@@ -1732,7 +1821,7 @@ static esp_err_t still_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   window.shot = async function(saveToSd){
@@ -1943,7 +2032,7 @@ static esp_err_t sound_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Audio", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <h2>Record sound</h2>
     <p class="sub">The microphone is on the Sense expansion board. The recording is saved to this device (the phone or computer you are using). It also works without an SD card.</p>
     <label for="secs">Length</label>
@@ -1965,7 +2054,7 @@ static esp_err_t sound_handler(httpd_req_t *req) {
   </section>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   window.record = async function(saveToSd){
@@ -2046,23 +2135,30 @@ static esp_err_t blescan_handler(httpd_req_t *req) {
   scan->setInterval(100);
   scan->setWindow(99);
 
-  BLEScanResults *found = scan->start((uint32_t)seconds, /*is_continue=*/false);
-  const int seen = found ? found->getCount() : 0;
+  // NimBLE starts a scan and hands out the collected results separately; the
+  // old POINTER to results no longer exists.
+  if (!scan->start((uint32_t)seconds, /*is_continue=*/false)) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Bluetooth scan did not start");
+    return ESP_FAIL;
+  }
+  BLEScanResults found = scan->getResults();
+  const int seen = found.getCount();
 
   String json = "[";
   int written = 0;
   for (int i = 0; i < seen && written < 30; ++i) {
-    BLEAdvertisedDevice dev = found->getDevice(i);
+    const BLEAdvertisedDevice* dev = found.getDevice(i);
+    if (!dev) continue;
 
-    String name = dev.getName().c_str();
+    String name = dev->getName().c_str();
     if (name.length() == 0) name = "(no name)";
     name.replace("\\", "\\\\");
     name.replace("\"", "\\\"");
 
     if (written) json += ",";
     json += "{\"name\":\"" + name + "\"";
-    json += ",\"addr\":\"" + String(dev.getAddress().toString().c_str()) + "\"";
-    json += ",\"rssi\":" + String(dev.getRSSI());
+    json += ",\"addr\":\"" + String(dev->getAddress().toString().c_str()) + "\"";
+    json += ",\"rssi\":" + String(dev->getRSSI());
     json += "}";
     written++;
   }
@@ -2148,7 +2244,7 @@ static esp_err_t tools_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Tools", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <h2>Wi-Fi networks</h2>
     <p class="sub">A plain scan of what is in the air near the camera. Nothing connects.</p>
     <div class="bar-buttons"><button class="primary" id="btnWifi" onclick="scanWifi()" title="Look for Wi-Fi networks nearby">Scan Wi-Fi</button></div>
@@ -2181,7 +2277,7 @@ static esp_err_t tools_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   const rows = function(list, empty){
@@ -2648,7 +2744,7 @@ static esp_err_t hardware_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Hardware", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <h2>Battery</h2>
     <p class="sub">The XIAO ESP32-S3 has no battery-sense pin. Add two equal resistors: BAT+ to D0, and D0 to GND. Set the ratio to 2 for equal resistors.</p>
     <div class="stats">
@@ -2686,7 +2782,7 @@ static esp_err_t hardware_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   const ACTIONS = [["none","Not used"],["photo","Take a picture"],["video","Start or stop recording"],["audio","Record 10 s of sound"]];
@@ -2875,7 +2971,7 @@ static esp_err_t wifi_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Wi-Fi", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <h2>This camera</h2>
     <div class="netline" style="border-top:0;padding-top:0;margin-top:0">
       <span id="netmode">--</span><span id="netaddr">--</span>
@@ -2927,7 +3023,7 @@ static esp_err_t wifi_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -3018,7 +3114,7 @@ static esp_err_t bluetooth_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Bluetooth", true);
 
-  httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+  sendHtmlStr(req, R"html(<section class="panel">
     <h2>Radio</h2>
     <p class="sub" id="blestate">Checking…</p>
     <div class="bar-buttons">
@@ -3053,7 +3149,7 @@ static esp_err_t bluetooth_handler(httpd_req_t *req) {
   </section>
 )html");
 
-  httpd_resp_sendstr_chunk(req, R"html(<script>
+  sendHtmlStr(req, R"html(<script>
 (function(){
   "use strict";
   function note(el, text, cls){ const m = XC.$(el); m.className = "msgline " + (cls || ""); m.textContent = text; }
@@ -3377,7 +3473,7 @@ static esp_err_t clips_handler(httpd_req_t *req) {
   pageBegin(req, "Clips", true);
 
   if (!g_sdAvailable) {
-    httpd_resp_sendstr_chunk(req, R"html(<section class="panel">
+    sendHtmlStr(req, R"html(<section class="panel">
       <p class="sub" style="margin:0"><b style="color:var(--ink)">No microSD card found.</b><br>
       Insert a card formatted as FAT32 (8-32 GB works best) and reboot the camera.
       Live view and settings still work without a card.</p>
@@ -3494,7 +3590,7 @@ static esp_err_t clips_handler(httpd_req_t *req) {
     html += "Recording starts a new clip folder when something moves. Open the live view and press Record to try it now.</p></section>";
   }
 
-  httpd_resp_sendstr_chunk(req, html.c_str());
+  pageAddStr(html.c_str());
   return pageEnd(req, NULL);
 }
 
@@ -4082,6 +4178,33 @@ static esp_err_t sensor_handler(httpd_req_t *req) {
   return httpd_resp_send(req, j.c_str(), j.length());
 }
 
+// ---------------------------------------------------------------------------
+// Captive-portal probes.
+//
+// Android, iOS, Windows and Firefox each ask one fixed URL as soon as a phone
+// joins a new network. They keep the network only when the answer looks like a
+// login page. A plain 404 makes Android mark the access point as "no internet"
+// and go back to the home network, which is why an Android phone would not stay
+// on the camera. Answering with a redirect to the camera page marks the access
+// point as a captive portal instead: the phone stays joined and offers
+// "Sign in to network", which opens the camera UI.
+//
+// These routes never need the device login. A probe cannot sign in, and a 401
+// would make the phone drop the network again.
+// ---------------------------------------------------------------------------
+static esp_err_t captive_handler(httpd_req_t *req) {
+  // Send the phone to whichever address this camera can answer on right now.
+  static char target[64];
+  const String host = g_apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+  snprintf(target, sizeof(target), "http://%s/", host.c_str());
+
+  httpd_resp_set_status(req, "302 Found");
+  httpd_resp_set_hdr(req, "Location", target);
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_type(req, "text/plain");
+  return httpd_resp_send(req, "Open the camera page\n", HTTPD_RESP_USE_STRLEN);
+}
+
 static void registerHandlers(httpd_handle_t server) {
   if (!server) return;
 
@@ -4126,6 +4249,18 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/inputs",    .method=HTTP_GET,  .handler=inputs_handler,   .user_ctx=NULL },
     { .uri="/inputmap",  .method=HTTP_POST, .handler=inputmap_handler, .user_ctx=NULL },
     { .uri="/i2c",       .method=HTTP_GET,  .handler=i2c_handler,      .user_ctx=NULL },
+
+    // Network reachability probes. The paths are fixed by the operating
+    // systems, so every one of them must answer.
+    { .uri="/generate_204",           .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
+    { .uri="/gen_204",                .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
+    { .uri="/hotspot-detect.html",    .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
+    { .uri="/library/test/success.html", .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
+    { .uri="/connecttest.txt",        .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
+    { .uri="/redirect",               .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
+    { .uri="/ncsi.txt",               .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
+    { .uri="/canonical.html",         .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
+    { .uri="/success.txt",            .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
   };
 
   const size_t count = sizeof(uris) / sizeof(uris[0]);
@@ -4142,10 +4277,23 @@ static void startWebServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = 80;
   config.ctrl_port = 32768;
-  // HTTPD_DEFAULT_CONFIG only reserves room for 8 routes; we register 11, so
-  // without this the last ones (/scan, /connect) silently fail to register.
+  // HTTPD_DEFAULT_CONFIG only reserves room for 8 routes; we register far more,
+  // so without this the last ones silently fail to register.
   config.max_uri_handlers = XIAOCAM_URI_COUNT + 2;
 
+  // Each open socket costs about 4 KB of internal RAM for the server's request
+  // buffer. Wi-Fi, Bluetooth and the camera leave only a few KB free on this
+  // board, and the stock limit of 7 sockets is enough to run it dry, after
+  // which a page request is accepted and then answered with nothing (a blank
+  // white page on the phone). Four sockets serve one phone, and the oldest idle
+  // socket is closed when they are all in use.
+  config.max_open_sockets  = 4;
+  config.lru_purge_enable  = true;
+  config.backlog_conn      = 3;
+  config.recv_wait_timeout = 10;
+  config.send_wait_timeout = 10;
+
+  Serial.printf("[mem] before HTTP server: heap=%u\n", (unsigned)ESP.getFreeHeap());
   if (httpd_start(&httpd, &config) != ESP_OK) {
     Serial.println("ERROR: httpd_start failed");
     httpd = NULL;
@@ -4155,28 +4303,28 @@ static void startWebServer() {
   }
 
   // HTTPS (TLS) on port 443 — a separate server instance with its own handle.
+  // Read server cert/key from NVS (populated once via setup page or first boot).
+  // Without a certificate the TLS server cannot start at all, so do not pay for
+  // the attempt: every kilobyte of internal RAM counts on this board.
+  const char* nvs_cert = NULL;
+  size_t nvs_cert_len = 0;
+  const char* nvs_key = NULL;
+  size_t nvs_key_len = 0;
+  if (!loadTLSFromNVS(&nvs_cert, &nvs_cert_len, &nvs_key, &nvs_key_len)) {
+    g_httpsActive = false;
+    Serial.println("No TLS certificate set; HTTPS stays off (HTTP on port 80 is up)");
+    return;
+  }
+
   httpd_ssl_config_t ssl_config = HTTPD_SSL_CONFIG_DEFAULT();
   ssl_config.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
   ssl_config.port_secure = 443;
   ssl_config.httpd.max_uri_handlers = XIAOCAM_URI_COUNT + 2;
   ssl_config.httpd.ctrl_port = 32769;
-  // Read server cert/key from NVS (populated once via setup page or first boot)
-  const char* nvs_cert = NULL;
-  size_t nvs_cert_len = 0;
-  const char* nvs_key = NULL;
-  size_t nvs_key_len = 0;
-  if (loadTLSFromNVS(&nvs_cert, &nvs_cert_len, &nvs_key, &nvs_key_len)) {
-    ssl_config.servercert = (const uint8_t*)nvs_cert;
-    ssl_config.servercert_len = nvs_cert_len;
-    ssl_config.prvtkey_pem = (const uint8_t*)nvs_key;
-    ssl_config.prvtkey_len = nvs_key_len;
-  } else {
-    ssl_config.servercert = NULL;
-    ssl_config.servercert_len = 0;
-    ssl_config.prvtkey_pem = NULL;
-    ssl_config.prvtkey_len = 0;
-    Serial.println("WARNING: No TLS cert/key in NVS; HTTPS will not start");
-  }
+  ssl_config.servercert = (const uint8_t*)nvs_cert;
+  ssl_config.servercert_len = nvs_cert_len;
+  ssl_config.prvtkey_pem = (const uint8_t*)nvs_key;
+  ssl_config.prvtkey_len = nvs_key_len;
   esp_err_t ssl_err = httpd_ssl_start(&httpd_secure, &ssl_config);
   if (ssl_err == ESP_OK) {
     registerHandlers(httpd_secure);
@@ -4282,6 +4430,12 @@ void setup() {
   // Ask the fitted camera what it can do before any setting is applied.
   detectCameraCapabilities();
 
+  // Heap checkpoints. Free internal RAM is the scarce resource on this board:
+  // Wi-Fi, Bluetooth, the camera and the web server all take from the same
+  // pool, and a few KB left over shows up as pages that never arrive.
+  Serial.printf("[mem] after camera: heap=%u psram=%u\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+
   // ---- Credentials ----
   Preferences prefs;
   String savedSsid, savedPass;
@@ -4312,6 +4466,7 @@ void setup() {
   // (Previously this happened only after two 12s join attempts, so the AP
   // did not exist for the first ~26 seconds after power-on.)
   startSetupAP();
+  Serial.printf("[mem] after access point: heap=%u\n", (unsigned)ESP.getFreeHeap());
 
   // Load BLE enabled setting from NVS early so it controls whether BLE starts
   {
@@ -4323,8 +4478,12 @@ void setup() {
   }
 
   if (g_bleEnabled) {
+    Serial.printf("[mem] before Bluetooth: heap=%u\n", (unsigned)ESP.getFreeHeap());
     BLEDevice::init("XiaoCam");
-    BLEDevice::setPower(ESP_PWR_LVL_P9);
+    // Ask for a large MTU so the app can write a full 63-character Wi-Fi
+    // password in one go; the phone still decides the final value.
+    BLEDevice::setMTU(185);
+    BLEDevice::setPowerLevel(ESP_PWR_LVL_P9);
 
     // createServer() must be called explicitly. On the real board getServer()
     // returned null right after init(), which silently disabled BLE: the log
@@ -4341,7 +4500,7 @@ void setup() {
   static const uint16_t MOTION_CHAR_UUID = 0xA0A1;
   pMotionChar = pService->createCharacteristic(
       BLEUUID(MOTION_CHAR_UUID),
-      BLECharacteristic::PROPERTY_NOTIFY
+      NIMBLE_PROPERTY::NOTIFY
   );
   pMotionChar->setValue("0");
 
@@ -4349,7 +4508,7 @@ void setup() {
   static const uint16_t CLIP_CHAR_UUID = 0xA0A2;
   pClipChar = pService->createCharacteristic(
       BLEUUID(CLIP_CHAR_UUID),
-      BLECharacteristic::PROPERTY_NOTIFY
+      NIMBLE_PROPERTY::NOTIFY
   );
   pClipChar->setValue("idle");
 
@@ -4357,7 +4516,7 @@ void setup() {
   static const uint16_t TRIGGER_CHAR_UUID = 0xA0A3;
   pTriggerChar = pService->createCharacteristic(
       BLEUUID(TRIGGER_CHAR_UUID),
-      BLECharacteristic::PROPERTY_WRITE
+      NIMBLE_PROPERTY::WRITE
   );
   pTriggerChar->setValue("0");
   pTriggerChar->setCallbacks(new TriggerWriteCallbacks());
@@ -4366,7 +4525,7 @@ void setup() {
   static const uint16_t INFO_CHAR_UUID = 0xA0A4;
   pInfoChar = pService->createCharacteristic(
       BLEUUID(INFO_CHAR_UUID),
-      BLECharacteristic::PROPERTY_READ
+      NIMBLE_PROPERTY::READ
   );
   pInfoChar->setValue("XiaoCam ESP32-S3");
 
@@ -4374,7 +4533,7 @@ void setup() {
   static const uint16_t WIFI_SSID_CHAR_UUID = 0xA0A5;
   BLECharacteristic* pSsidChar = pService->createCharacteristic(
       BLEUUID(WIFI_SSID_CHAR_UUID),
-      BLECharacteristic::PROPERTY_WRITE
+      NIMBLE_PROPERTY::WRITE
   );
   pSsidChar->setValue("");
   pSsidChar->setCallbacks(new WifiSsidCallbacks());
@@ -4382,7 +4541,7 @@ void setup() {
   static const uint16_t WIFI_PASS_CHAR_UUID = 0xA0A7;
   BLECharacteristic* pPassChar = pService->createCharacteristic(
       BLEUUID(WIFI_PASS_CHAR_UUID),
-      BLECharacteristic::PROPERTY_WRITE
+      NIMBLE_PROPERTY::WRITE
   );
   pPassChar->setValue("");
   pPassChar->setCallbacks(new WifiPassCallbacks());
@@ -4390,14 +4549,14 @@ void setup() {
   static const uint16_t NET_CHAR_UUID = 0xA0A6;
   pNetChar = pService->createCharacteristic(
       BLEUUID(NET_CHAR_UUID),
-      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
   );
   pNetChar->setValue("{\"mode\":\"ap\",\"ip\":\"192.168.4.1\",\"connected\":false}");
 
     pService->start();
 
     BLEAdvertising* adv = BLEDevice::getAdvertising();
-    adv->setScanResponse(true);
+    adv->enableScanResponse(true);
     // The service UUID must be in the advertising packet. Without it a phone
     // that filters its scan on the XiaoCam service finds nothing at all, which
     // is exactly what happened before: the camera advertised, the app saw no
@@ -4411,21 +4570,22 @@ void setup() {
     // Seven: motion, clip, trigger, info, SSID, password and network state.
     Serial.println("BLE service ready with 7 characteristics");
     }  // pServer valid
+    Serial.printf("[mem] after Bluetooth: heap=%u\n", (unsigned)ESP.getFreeHeap());
   }
   else {
     Serial.println("BLE disabled per settings");
   }
 
   startWebServer();
+  Serial.printf("[mem] after web server: heap=%u\n", (unsigned)ESP.getFreeHeap());
 
   // mDNS: the camera answers at http://xiaocam.local, so a computer or a
   // phone on the same network does not need to know the IP address.
-  if (MDNS.begin("xiaocam")) {
-    MDNS.addService("http", "tcp", 80);
-    Serial.println("mDNS ready: http://xiaocam.local");
-  } else {
-    Serial.println("WARNING: mDNS did not start; use the IP address");
-  }
+  // mDNS costs about 6 KB of internal RAM and is only useful when the camera is
+  // a client on a home network; on its own access point the name adds nothing
+  // and the memory is needed to serve pages.
+  startMdns();
+  Serial.printf("[mem] after mDNS: heap=%u\n", (unsigned)ESP.getFreeHeap());
 
   // Load camera settings from NVS (applied to hardware on boot)
   applyCameraSettingsFromNVS();
@@ -4523,6 +4683,18 @@ static void printAccessInfo() {
   if (!sta) {
     Serial.printf("Join the '%s' AP (password '%s') to configure Wi-Fi.\n", AP_SSID, AP_PASS);
   }
+}
+
+// Start mDNS once. Safe to call from the boot path and from a join task.
+static void startMdns() {
+  if (g_mdnsStarted) return;
+  if (!MDNS.begin("xiaocam")) {
+    Serial.println("WARNING: mDNS did not start; use the IP address");
+    return;
+  }
+  MDNS.addService("http", "tcp", 80);
+  g_mdnsStarted = true;
+  Serial.println("mDNS ready: http://xiaocam.local");
 }
 
 // Join the stored network in the background so the setup AP keeps serving.

@@ -106,7 +106,7 @@ Without PSRAM the list is capped at SVGA, as in the CameraWebServer example.
 
 **Bluetooth (BLE)**
 
-A GATT service (UUID `0xA0A0`) with four characteristics:
+A GATT service (UUID `0xA0A0`) with seven characteristics:
 
 | UUID | Use |
 |---|---|
@@ -114,6 +114,14 @@ A GATT service (UUID `0xA0A0`) with four characteristics:
 | `0xA0A2` | clip state (notify) |
 | `0xA0A3` | capture trigger (write) |
 | `0xA0A4` | device info (read) |
+| `0xA0A5` | Wi-Fi network name (write) |
+| `0xA0A6` | network state as JSON (read, notify) |
+| `0xA0A7` | Wi-Fi password (write; this write starts the join) |
+
+The camera advertises the service UUID and its name, so a phone app can filter
+on either. Bluetooth runs on the NimBLE stack (about 65 KB of RAM) instead of
+the Bluedroid stack the Arduino core uses by default (about 79 KB). The
+remaining RAM is what makes the web pages arrive at all.
 
 ---
 
@@ -143,6 +151,11 @@ Install [PlatformIO](https://platformio.org/) (the CLI, or the VS Code extension
 ```bash
 pip install platformio
 ```
+
+The firmware needs one extra library, which `platformio.ini` already lists:
+[NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) (Apache-2.0).
+`pio run` downloads it on the first build. The phone app needs Flutter 3.35 or
+newer and the Android SDK; `flutter pub get` installs the rest.
 
 ### 2. Build
 
@@ -225,6 +238,7 @@ back arrow to the home screen and the same footer links.
 | `/i2c?sda=N&scl=N` | GET | Scan the I2C bus and name common devices |
 | `/control?action=newclip` | GET | Start a new clip (same as the BLE trigger) |
 | `/setup` | GET | Setup page |
+| `/generate_204`, `/hotspot-detect.html`, `/connecttest.txt`, `/ncsi.txt` and the other probe paths | GET | Answer the phone's "is there internet?" check with a redirect to the camera page, so Android and iOS keep the access point |
 
 `/settings` accepts: `resolutionIndex`, `qualityIndex`, `motionThreshIndex`
 (zero-based, 0–8), `frameIntervalMs` (10–5000), `clipSeconds` (10–3600),
@@ -247,6 +261,14 @@ This is an honest list. Please read it before you open an issue.
 - Camera settings and image tuning applied to the sensor
 - Web pages at 390 px and 1280 px wide, on a phone-sized and a desktop-sized window
 - Error and empty states (for example: no SD card)
+- Every web page opens over the camera's own access point: `/`, `/camera`,
+  `/wifi`, `/live`, `/sound`, `/tools`, `/hardware`, `/clips`, `/bluetooth`,
+  `/tuning`, `/still` and `/setup` returned 10–17 KB each in under a second
+- The live stream and one still picture over the access point (`/stream` sent
+  359 KB in 6 s, `/capture` returned a valid JPEG)
+- An Android phone joined `XiaoCam`, got an address and fetched `/status`; the
+  network probe answers with a redirect, so the phone offers "Sign in to
+  network" instead of dropping the access point
 
 **Known problems and gaps**
 
@@ -256,8 +278,20 @@ This is an honest list. Please read it before you open an issue.
   current source, but it has **not been re-tested on hardware after a reboot**.
 - **Recording, motion and clip download were not tested on hardware** because no
   SD card was inserted during the last test run.
-- **BLE was not tested** with a real phone or a BLE scanner. The service
-  compiles and starts, but no client has connected yet.
+- **The BLE handover has not been re-tested since the move to NimBLE.** The
+  service starts and advertises (seen on the serial log), but no phone app has
+  written a network name over it after the change. If the app finds the camera
+  but the join does nothing, this is the first place to look.
+- **The Bluetooth scan on the Tools page returned an empty list on the test
+  board.** It runs without an error, but no nearby device was listed, so treat
+  it as untested.
+- **The Wi-Fi join to a WPA3 network still failed on the test router.** Reason
+  202 (SAE hash-to-element) and reason 2 (auth expire) came back, and the saved
+  password for that network may also be out of date. Use a WPA2 network, or
+  change the password in the camera's settings and try again.
+- **A device login password of 64 characters or more locks you out.** The value
+  is saved in full but compared against only the first 63 characters, so the
+  login never matches. Use a shorter password until this is fixed.
 - **HTTPS does not start by default.** Port 443 needs a certificate and key in
   NVS. Paste them on the Wi-Fi page (each 3000 bytes or less); the camera
   restarts and starts HTTPS. This path has not been tested on hardware yet, so
@@ -265,8 +299,6 @@ This is an honest list. Please read it before you open an issue.
 - **HTTP Basic auth over plain HTTP is not encrypted.** On an open network
   anyone who can watch the traffic can read the login. Add a certificate, or
   use the camera only on a network you trust.
-- **The Android app in `android/` is unfinished** (it has no `MainActivity`) and
-  is not part of the published repository.
 - The access point password `xiaocam123` is a fixed default.
 - **The microphone was not tested on hardware.** The PDM driver (GPIO41 data,
   GPIO42 clock) builds and the page works against a mock, but no recording has
