@@ -38,14 +38,25 @@ static USBHIDKeyboard UsbKeyboard;
 #define NVS_SERVER_CERT "server_cert_pem"
 #define NVS_SERVER_KEY "server_key_pem"
 
-// Helper: read auth credentials from NVS
+// Helper: read auth credentials from NVS.
+//
+// isKey() is checked first on purpose. getString() on a key that is not there
+// logs an error through printf, and printf needs about 700 bytes of stack.
+// This runs inside the web server task, which has 4 KB in total, so calling it
+// on a fresh device (no login yet) pushed the task past its stack and reset the
+// board. That made "Save and connect" on the Wi-Fi page restart the camera
+// without saving anything, so the camera never joined the new network.
 static bool loadAuthFromNVS(const char** out_user, const char** out_pass) {
   static char stored_user[64];
   static char stored_pass[64];
   Preferences prefs;
-  if (!prefs.begin("xicamcfg", false)) return false;
-  String user_str = prefs.getString(NVS_AUTH_USERNAME);
-  String pass_str = prefs.getString(NVS_AUTH_PASSWORD);
+  if (!prefs.begin("xicamcfg", true)) return false;   // read only
+  if (!prefs.isKey(NVS_AUTH_USERNAME) || !prefs.isKey(NVS_AUTH_PASSWORD)) {
+    prefs.end();
+    return false;   // no login stored: the device is open
+  }
+  String user_str = prefs.getString(NVS_AUTH_USERNAME, "");
+  String pass_str = prefs.getString(NVS_AUTH_PASSWORD, "");
   prefs.end();
   strncpy(stored_user, user_str.c_str(), sizeof(stored_user) - 1);
   stored_user[sizeof(stored_user) - 1] = '\0';
@@ -459,9 +470,9 @@ static bool           g_httpsActive = false;  // true when port 443 is listening
 static void saveAppSettingsToNVS();
 
 // Number of URI handlers we register (keep in sync with registerHandlers()).
-// 12 pages, 19 API entries (settings and power take two verbs each) and 9
+// 12 pages, 20 API entries (settings and power take two verbs each) and 9
 // captive-portal probes.
-#define XIAOCAM_URI_COUNT 42
+#define XIAOCAM_URI_COUNT 43
 
 // Set to true once an SD card mounts successfully. When false, the camera
 // and web UI still work; recording/motion are skipped and the /clips and
@@ -3031,7 +3042,9 @@ static esp_err_t wifi_handler(httpd_req_t *req) {
     <input id="pass" type="password" placeholder="Password" autocomplete="off">
     <div class="bar-buttons">
       <button class="primary" onclick="join()" title="Save the network and restart the camera">Save and connect</button>
+      <button class="ghost" onclick="forget()" title="Delete the saved network name and password, then restart with the camera's own access point">Forget this network</button>
     </div>
+    <p class="sub">Use "Forget this network" when the saved password is wrong: the camera then comes back as the XiaoCam access point at 192.168.4.1.</p>
     <div id="wmsg" class="msgline" role="status" aria-live="polite"></div>
   </section>
 
@@ -3110,6 +3123,18 @@ static esp_err_t wifi_handler(httpd_req_t *req) {
       const text = await r.text();
       note("wmsg", text || (r.ok ? "Saved." : "Save failed."), r.ok ? "ok" : "err");
     }catch(e){ note("wmsg", "Saved. The camera is restarting and will join that network.", "ok"); }
+  };
+
+  // Delete the stored network. The camera restarts, so a failed request is
+  // normal: the connection drops before the answer arrives.
+  window.forget = async function(){
+    if (!confirm("Delete the saved network? The camera restarts with its own access point at 192.168.4.1.")) return;
+    note("wmsg", "Clearing…", "");
+    try{
+      const r = await fetch("/forget", {credentials: "same-origin"});
+      const text = await r.text();
+      note("wmsg", text || (r.ok ? "Cleared. The camera is restarting." : "Clear failed."), r.ok ? "ok" : "err");
+    }catch(e){ note("wmsg", "Cleared. The camera is restarting with its own access point.", "ok"); }
   };
 
   window.saveAuth = async function(){
@@ -3783,9 +3808,12 @@ static esp_err_t scan_handler(httpd_req_t *req) {
 
 static esp_err_t connect_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
-  char query[512] = {0};
-  char ssidEnc[200] = {0}, passEnc[300] = {0};
-  char ssid[100] = {0}, pass[200] = {0};
+  // Sizes follow the protocol limits, because every byte here comes out of the
+  // 4 KB web server stack: a name is 32 bytes and a password 63, and each is at
+  // most three times longer after URL encoding.
+  char query[400] = {0};
+  char ssidEnc[140] = {0}, passEnc[220] = {0};
+  char ssid[40] = {0}, pass[72] = {0};
 
   if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
       httpd_query_key_value(query, "ssid", ssidEnc, sizeof(ssidEnc)) != ESP_OK) {
@@ -3819,6 +3847,32 @@ static esp_err_t connect_handler(httpd_req_t *req) {
 
   httpd_resp_set_type(req, "text/plain");
   httpd_resp_sendstr(req, "Saved. Rebooting and joining that network...");
+  vTaskDelay(pdMS_TO_TICKS(1200));
+  ESP.restart();
+  return ESP_OK;
+}
+
+// GET /forget  -> delete the network name and password, then restart.
+// The camera comes back as the setup access point only. This is the way out of
+// a wrong password that is stored on the device: without it the camera keeps
+// retrying the same details on every boot and there is no way to fix them from
+// the web page, because the page is only reachable on the network it cannot
+// join. The response is sent before the restart so the browser sees a message.
+static esp_err_t forget_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  Preferences prefs;
+  if (prefs.begin("wificfg", false)) {
+    prefs.clear();   // drops every key in the namespace: ssid and pass
+    prefs.end();
+  } else {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nvs open failed");
+    return ESP_FAIL;
+  }
+
+  Serial.println("[setup] saved network cleared, rebooting to the access point");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_sendstr(req, "Network cleared. The camera restarts with its own access point.");
   vTaskDelay(pdMS_TO_TICKS(1200));
   ESP.restart();
   return ESP_OK;
@@ -4278,6 +4332,8 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/settings",  .method=HTTP_POST, .handler=settings_handler, .user_ctx=NULL },
     { .uri="/scan",      .method=HTTP_GET, .handler=scan_handler,      .user_ctx=NULL },
     { .uri="/connect",   .method=HTTP_GET, .handler=connect_handler,   .user_ctx=NULL },
+    // Deletes the stored network name and password, then restarts.
+    { .uri="/forget",    .method=HTTP_GET, .handler=forget_handler,    .user_ctx=NULL },
     { .uri="/setauth",   .method=HTTP_POST, .handler=setauth_handler,  .user_ctx=NULL },
     { .uri="/setcert",   .method=HTTP_POST, .handler=setcert_handler,  .user_ctx=NULL },
     // Records the microphone and returns a WAV file in the body.
