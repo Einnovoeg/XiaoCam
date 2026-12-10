@@ -270,6 +270,12 @@ This is an honest list. Please read it before you open an issue.
 - An Android phone joined `XiaoCam`, got an address and fetched `/status`; the
   network probe answers with a redirect, so the phone offers "Sign in to
   network" instead of dropping the access point
+- The "Sign in to network" window on an Android phone. The access point now
+  runs a small name service: every name answers `192.168.4.1`, so the phone's
+  own internet check reaches the camera and it offers "Sign in to a Wi-Fi
+  network XiaoCam". Checked on the phone: `captive.apple.com` and
+  `connectivitycheck.gstatic.com` resolved to `192.168.4.1`, the camera log
+  showed `[captive] /generate_204`, and the notification appeared in the shade.
 - The Bluetooth handover after the move to NimBLE. A Bluetooth client on a
   laptop found `XiaoCam`, connected, saw the service `0xA0A0` with all seven
   characteristics, and wrote a network name to `0xA0A5` and a password to
@@ -313,13 +319,6 @@ This is an honest list. Please read it before you open an issue.
   and joined later on its own, so a join can still take 20–40 seconds now and
   then. Restarting the camera, or sending the details again from the app, fixes
   it. "Forget this network" also deletes the remembered settings.
-- **The "Sign in to network" window may not appear on a phone.** The camera
-  answers the standard check paths (`/generate_204`, `/hotspot-detect.html`,
-  `/connecttest.txt`, `/ncsi.txt`) with a redirect to its page, but it runs no
-  name service on its access point. A phone that checks a host name such as
-  `captive.apple.com` cannot look it up, so nothing reaches those paths. Type
-  `192.168.4.1` in the browser instead. A small name service that answers every
-  name with the camera's address would fix this.
 - **Most entries in the Bluetooth list show `(no name)`.** Many devices, and
   phones in particular, send only a changing address and no name, so the list
   shows the address and the signal strength. A few devices give a name

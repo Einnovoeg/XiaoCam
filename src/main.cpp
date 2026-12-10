@@ -4,6 +4,8 @@
 #include "esp_wifi.h"
 #include <Preferences.h>
 #include <mbedtls/base64.h>
+#include <lwip/udp.h>       // the name service below uses the network stack directly
+#include <lwip/tcpip.h>     // LOCK_TCPIP_CORE: its calls must hold the stack lock
 #include <ESPmDNS.h>
 // Bluetooth: NimBLE instead of the Bluedroid stack that the Arduino core uses
 // by default. Bluedroid took about 79 KB of internal RAM, which left the web
@@ -4355,6 +4357,10 @@ static esp_err_t captive_handler(httpd_req_t *req) {
   const String host = g_apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
   snprintf(target, sizeof(target), "http://%s/", host.c_str());
 
+  // One line per check: this is how you see that a phone actually ran its
+  // internet check instead of sitting on "no internet".
+  Serial.printf("[captive] %s\n", req->uri);
+
   httpd_resp_set_status(req, "302 Found");
   httpd_resp_set_hdr(req, "Location", target);
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -4538,6 +4544,137 @@ static bool initCamera() {
     return false;
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Name service for the access point (port 53, UDP)
+//
+// The access point hands its own address to the phone as the DNS server, but
+// nothing was listening on port 53, so every name lookup failed. A phone that
+// checks a name before it decides whether the network has internet
+// (captive.apple.com, connectivitycheck.gstatic.com) never reached the
+// captive-portal routes below, so no "Sign in to network" window appeared.
+//
+// This answers every A query with the camera's own address. Those name checks
+// then become ordinary requests to 192.168.4.1, and the captive routes answer
+// them with a redirect to the camera page, which is what makes the phone show
+// the window. Nothing is forwarded: this is a closed device meant for setup.
+// ---------------------------------------------------------------------------
+static bool g_dnsStarted = false;
+
+// Room for the largest plain DNS message over UDP. Static, so it does not come
+// out of a task stack.
+static uint8_t g_dnsIn[512];
+
+// Answers one query. This runs in the network stack's own thread, so it needs
+// no task and no stack of its own: a separate task cost 3 KB of RAM and left the
+// board too short of memory to let a phone join the access point.
+static void dnsAnswer(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
+  if (!p || p->tot_len < 12) return;                 // shorter than a DNS header
+  if ((WiFi.getMode() & WIFI_MODE_AP) == 0) return;  // no access point, no own address
+
+  const u16_t n = pbuf_copy_partial(p, g_dnsIn, sizeof(g_dnsIn), 0);
+
+  // Walk the question name to its zero byte. A query never uses compression.
+  size_t qEnd = 12;
+  while (qEnd < n && g_dnsIn[qEnd] != 0) {
+    if ((g_dnsIn[qEnd] & 0xC0) != 0) return;         // compressed query: drop it
+    qEnd += (size_t)g_dnsIn[qEnd] + 1;
+  }
+  if (qEnd + 5 > n) return;                          // bad name or cut off
+
+  const uint16_t qtype  = (uint16_t)((g_dnsIn[qEnd + 1] << 8) | g_dnsIn[qEnd + 2]);
+  const uint16_t qclass = (uint16_t)((g_dnsIn[qEnd + 3] << 8) | g_dnsIn[qEnd + 4]);
+  const size_t questionEnd = qEnd + 5;               // zero byte, type and class
+
+  const bool withAnswer = (qtype == 1 && qclass == 1);   // A record, IN class
+  const size_t len = questionEnd + (withAnswer ? 16 : 0);
+
+  struct pbuf *q = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
+  if (!q) {
+    Serial.println("[dns] no buffer for the reply");
+    return;
+  }
+  uint8_t *o = (uint8_t *)q->payload;
+
+  // Header and question, then the flags and counts that make this a reply.
+  memcpy(o, g_dnsIn, questionEnd);
+  o[2] = (uint8_t)(0x84 | (g_dnsIn[2] & 0x01));   // response, authoritative, keep RD
+  o[3] = 0x00;                                    // no truncation, rcode 0
+  o[6] = 0; o[7] = withAnswer ? 1 : 0;            // one answer, or none
+  o[8] = 0; o[9] = 0;                             // no authority records
+  o[10] = 0; o[11] = 0;                           // no additional records
+
+  if (withAnswer) {
+    // Name points back at the question (0xC00C), type A, class IN, 60 s TTL,
+    // four bytes of address.
+    static const uint8_t answer[] = {
+      0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04
+    };
+    memcpy(o + questionEnd, answer, sizeof(answer));
+    const IPAddress ap = WiFi.softAPIP();
+    for (int i = 0; i < 4; i++) o[questionEnd + sizeof(answer) + i] = ap[i];
+  }
+  // An empty answer is correct for AAAA and every other type: the phone then
+  // falls back to the A query instead of waiting for a timeout.
+
+  const err_t sent = udp_sendto(pcb, q, addr, port);
+  if (sent != ERR_OK) Serial.printf("[dns] reply failed: %d\n", (int)sent);
+  pbuf_free(q);
+}
+
+// Entry point from the network stack.
+static void dnsRecv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+                    const ip_addr_t *addr, u16_t port) {
+  (void)arg;
+  if (!p) return;
+
+  // One line for the first query only: it says the service is reachable without
+  // filling the log with a line per lookup.
+  static bool reportedFirst = false;
+  if (!reportedFirst) {
+    reportedFirst = true;
+    Serial.printf("[dns] first query from %s\n", ipaddr_ntoa(addr));
+  }
+
+  dnsAnswer(pcb, p, addr, port);
+  pbuf_free(p);
+}
+
+// Start the name service once, after the access point is up.
+//
+// The calls below run from the setup task, not from the network stack's own
+// thread, so they must hold LOCK_TCPIP_CORE(). Without it lwIP stops on
+// "assert failed: udp_new (Required to lock TCPIP core functionality!)" and the
+// board reboots for ever. The receive callback runs inside that thread already
+// and must not take the lock again.
+static void startDnsResponder() {
+  if (g_dnsStarted) return;
+
+  struct udp_pcb *pcb = NULL;
+  err_t bindResult = ERR_MEM;
+
+  LOCK_TCPIP_CORE();
+  pcb = udp_new();
+  if (pcb) {
+    udp_recv(pcb, dnsRecv, NULL);
+    bindResult = udp_bind(pcb, IP_ADDR_ANY, 53);
+    if (bindResult != ERR_OK) {
+      udp_remove(pcb);
+      pcb = NULL;
+    }
+  }
+  UNLOCK_TCPIP_CORE();
+
+  if (!pcb) {
+    Serial.println(bindResult == ERR_MEM
+                   ? "[dns] no memory for the name service; the portal needs the IP address"
+                   : "[dns] port 53 is busy; the portal needs the IP address");
+    return;
+  }
+
+  g_dnsStarted = true;
+  Serial.println("[dns] answering every name lookup with 192.168.4.1");
 }
 
 // =========================
@@ -4789,6 +4926,10 @@ static void startSetupAP() {
     Serial.println("ERROR: softAP start failed.");
     return;
   }
+
+  // Without this the phone cannot look up a name, so its internet check never
+  // reaches the captive-portal routes.
+  startDnsResponder();
 
   wifi_mode_t m = WIFI_MODE_NULL;
   esp_wifi_get_mode(&m);
