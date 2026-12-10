@@ -470,9 +470,9 @@ static bool           g_httpsActive = false;  // true when port 443 is listening
 static void saveAppSettingsToNVS();
 
 // Number of URI handlers we register (keep in sync with registerHandlers()).
-// 12 pages, 20 API entries (settings and power take two verbs each) and 9
+// 12 pages, 20 API entries (settings and power take two verbs each) and 6
 // captive-portal probes.
-#define XIAOCAM_URI_COUNT 43
+#define XIAOCAM_URI_COUNT 40
 
 // Set to true once an SD card mounts successfully. When false, the camera
 // and web UI still work; recording/motion are skipped and the /clips and
@@ -1387,21 +1387,9 @@ static void pageAddStr(const char *text) {
   if (text) pageAdd(text, strlen(text));
 }
 
-// Kept as a function so every page handler reads the same as before: the name
-// adds text to the page instead of writing to the socket immediately.
-static bool sendHtmlStr(httpd_req_t *req, const char *html) {
-  (void)req;
-  pageAddStr(html);
-  return true;
-}
-
 // Start a page: shared head, then its title bar. The home page shows the brand;
 // every other page shows a back arrow to "/".
-//
-// Every page request is logged with the free heap, so a page that arrives empty
-// on a phone can be traced to the request that built it.
 static void pageBegin(httpd_req_t *req, const char *title, bool showBack) {
-  Serial.printf("[http] %s heap=%u\n", req->uri, (unsigned)ESP.getFreeHeap());
   g_pageLen = 0;                     // reuse the buffer for this page
   httpd_resp_set_type(req, "text/html");
   pageAddStr(PAGE_HEAD);
@@ -1451,7 +1439,7 @@ static esp_err_t index_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "XiaoCam", false);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <div class="stats">
       <div><b id="st_rec">--</b><span>Recording</span></div>
       <div><b id="st_motion">--</b><span>Motion</span></div>
@@ -1498,7 +1486,7 @@ static esp_err_t index_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -1528,7 +1516,7 @@ static esp_err_t live_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Live view", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <div class="view corners">
       <img id="stream" src="/stream" alt="Live camera view">
       <div id="st">Connecting…</div>
@@ -1552,7 +1540,7 @@ static esp_err_t live_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -1624,7 +1612,7 @@ static esp_err_t camera_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Camera", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <h2>Picture and recording <span id="sensorName"></span></h2>
     <div class="fields" id="appSettings"></div>
     <div class="checks" id="appToggles"></div>
@@ -1635,7 +1623,7 @@ static esp_err_t camera_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -1723,7 +1711,7 @@ static esp_err_t tuning_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Image tuning", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <h2>Picture controls</h2>
     <div id="tuneSliders"></div>
     <div class="checks" id="tuneToggles"></div>
@@ -1734,7 +1722,7 @@ static esp_err_t tuning_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -1842,7 +1830,7 @@ static esp_err_t still_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Capture", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <h2>One picture</h2>
     <p class="sub">The camera takes one JPEG frame and sends it to this device. Your browser saves it in Downloads. An SD card is not needed.</p>
     <div class="bar-buttons">
@@ -1857,7 +1845,7 @@ static esp_err_t still_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   window.shot = async function(saveToSd){
@@ -2068,7 +2056,7 @@ static esp_err_t sound_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Audio", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <h2>Record sound</h2>
     <p class="sub">The microphone is on the Sense expansion board. The recording is saved to this device (the phone or computer you are using). It also works without an SD card.</p>
     <label for="secs">Length</label>
@@ -2090,7 +2078,7 @@ static esp_err_t sound_handler(httpd_req_t *req) {
   </section>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   window.record = async function(saveToSd){
@@ -2296,7 +2284,7 @@ static esp_err_t tools_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Tools", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <h2>Wi-Fi networks</h2>
     <p class="sub">A plain scan of what is in the air near the camera. Nothing connects.</p>
     <div class="bar-buttons"><button class="primary" id="btnWifi" onclick="scanWifi()" title="Look for Wi-Fi networks nearby">Scan Wi-Fi</button></div>
@@ -2329,7 +2317,7 @@ static esp_err_t tools_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   const rows = function(list, empty){
@@ -2796,7 +2784,7 @@ static esp_err_t hardware_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Hardware", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <h2>Battery</h2>
     <p class="sub">The XIAO ESP32-S3 has no battery-sense pin. Add two equal resistors: BAT+ to D0, and D0 to GND. Set the ratio to 2 for equal resistors.</p>
     <div class="stats">
@@ -2834,7 +2822,7 @@ static esp_err_t hardware_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   const ACTIONS = [["none","Not used"],["photo","Take a picture"],["video","Start or stop recording"],["audio","Record 10 s of sound"]];
@@ -3023,7 +3011,7 @@ static esp_err_t wifi_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Wi-Fi", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <h2>This camera</h2>
     <div class="netline" style="border-top:0;padding-top:0;margin-top:0">
       <span id="netmode">--</span><span id="netaddr">--</span>
@@ -3077,7 +3065,7 @@ static esp_err_t wifi_handler(httpd_req_t *req) {
   <div id="msg" role="status" aria-live="polite"></div>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   const $ = XC.$;
@@ -3180,7 +3168,7 @@ static esp_err_t bluetooth_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
   pageBegin(req, "Bluetooth", true);
 
-  sendHtmlStr(req, R"html(<section class="panel">
+  pageAddStr(R"html(<section class="panel">
     <h2>Radio</h2>
     <p class="sub" id="blestate">Checking…</p>
     <div class="bar-buttons">
@@ -3215,7 +3203,7 @@ static esp_err_t bluetooth_handler(httpd_req_t *req) {
   </section>
 )html");
 
-  sendHtmlStr(req, R"html(<script>
+  pageAddStr(R"html(<script>
 (function(){
   "use strict";
   function note(el, text, cls){ const m = XC.$(el); m.className = "msgline " + (cls || ""); m.textContent = text; }
@@ -3539,7 +3527,7 @@ static esp_err_t clips_handler(httpd_req_t *req) {
   pageBegin(req, "Clips", true);
 
   if (!g_sdAvailable) {
-    sendHtmlStr(req, R"html(<section class="panel">
+    pageAddStr(R"html(<section class="panel">
       <p class="sub" style="margin:0"><b style="color:var(--ink)">No microSD card found.</b><br>
       Insert a card formatted as FAT32 (8-32 GB works best) and reboot the camera.
       Live view and settings still work without a card.</p>
@@ -4354,10 +4342,7 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/hotspot-detect.html",    .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
     { .uri="/library/test/success.html", .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
     { .uri="/connecttest.txt",        .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
-    { .uri="/redirect",               .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
     { .uri="/ncsi.txt",               .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
-    { .uri="/canonical.html",         .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
-    { .uri="/success.txt",            .method=HTTP_GET, .handler=captive_handler, .user_ctx=NULL },
   };
 
   const size_t count = sizeof(uris) / sizeof(uris[0]);
@@ -4390,7 +4375,6 @@ static void startWebServer() {
   config.recv_wait_timeout = 10;
   config.send_wait_timeout = 10;
 
-  Serial.printf("[mem] before HTTP server: heap=%u\n", (unsigned)ESP.getFreeHeap());
   if (httpd_start(&httpd, &config) != ESP_OK) {
     Serial.println("ERROR: httpd_start failed");
     httpd = NULL;
@@ -4418,6 +4402,9 @@ static void startWebServer() {
   ssl_config.port_secure = 443;
   ssl_config.httpd.max_uri_handlers = XIAOCAM_URI_COUNT + 2;
   ssl_config.httpd.ctrl_port = 32769;
+  // Same memory limits as the plain server above.
+  ssl_config.httpd.max_open_sockets = 4;
+  ssl_config.httpd.lru_purge_enable = true;
   ssl_config.servercert = (const uint8_t*)nvs_cert;
   ssl_config.servercert_len = nvs_cert_len;
   ssl_config.prvtkey_pem = (const uint8_t*)nvs_key;
@@ -4527,11 +4514,10 @@ void setup() {
   // Ask the fitted camera what it can do before any setting is applied.
   detectCameraCapabilities();
 
-  // Heap checkpoints. Free internal RAM is the scarce resource on this board:
-  // Wi-Fi, Bluetooth, the camera and the web server all take from the same
-  // pool, and a few KB left over shows up as pages that never arrive.
-  Serial.printf("[mem] after camera: heap=%u psram=%u\n",
-                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+  // Free internal RAM is the scarce resource on this board: Wi-Fi, Bluetooth,
+  // the camera and the web server all take from the same pool, and a few KB
+  // left over shows up as pages that never arrive. The 10 s heartbeat in
+  // loop() prints the free heap, which is enough to follow it.
 
   // ---- Credentials ----
   Preferences prefs;
@@ -4563,7 +4549,6 @@ void setup() {
   // (Previously this happened only after two 12s join attempts, so the AP
   // did not exist for the first ~26 seconds after power-on.)
   startSetupAP();
-  Serial.printf("[mem] after access point: heap=%u\n", (unsigned)ESP.getFreeHeap());
 
   // Load BLE enabled setting from NVS early so it controls whether BLE starts
   {
@@ -4575,7 +4560,6 @@ void setup() {
   }
 
   if (g_bleEnabled) {
-    Serial.printf("[mem] before Bluetooth: heap=%u\n", (unsigned)ESP.getFreeHeap());
     BLEDevice::init("XiaoCam");
     // Ask for a large MTU so the app can write a full 63-character Wi-Fi
     // password in one go; the phone still decides the final value.
@@ -4667,14 +4651,12 @@ void setup() {
     // Seven: motion, clip, trigger, info, SSID, password and network state.
     Serial.println("BLE service ready with 7 characteristics");
     }  // pServer valid
-    Serial.printf("[mem] after Bluetooth: heap=%u\n", (unsigned)ESP.getFreeHeap());
   }
   else {
     Serial.println("BLE disabled per settings");
   }
 
   startWebServer();
-  Serial.printf("[mem] after web server: heap=%u\n", (unsigned)ESP.getFreeHeap());
 
   // mDNS: the camera answers at http://xiaocam.local, so a computer or a
   // phone on the same network does not need to know the IP address.
@@ -4682,7 +4664,6 @@ void setup() {
   // a client on a home network; on its own access point the name adds nothing
   // and the memory is needed to serve pages.
   startMdns();
-  Serial.printf("[mem] after mDNS: heap=%u\n", (unsigned)ESP.getFreeHeap());
 
   // Load camera settings from NVS (applied to hardware on boot)
   applyCameraSettingsFromNVS();
@@ -4819,58 +4800,6 @@ static void staConnectTask(void* arg) {
 
   vTaskDelete(NULL);
 }
-
-#if 0  // replaced by joinNetwork() above; kept out of the build on purpose
-static void oldJoinCode() {
-  auto tryJoin = [](wifi_auth_mode_t auth, bool pmfRequired, uint32_t ms) -> bool {
-    esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(200));
-    wifi_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    strncpy((char*)cfg.sta.ssid, g_ssid.c_str(), sizeof(cfg.sta.ssid) - 1);
-    strncpy((char*)cfg.sta.password, g_pass.c_str(), sizeof(cfg.sta.password) - 1);
-    cfg.sta.threshold.authmode = auth;
-    cfg.sta.pmf_cfg.capable = true;
-    cfg.sta.pmf_cfg.required = pmfRequired;
-    cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
-    esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &cfg);
-    if (e != ESP_OK) { Serial.printf(" set_config=0x%x", e); return false; }
-    e = esp_wifi_connect();
-    if (e != ESP_OK) { Serial.printf(" connect=0x%x", e); return false; }
-
-    const uint32_t t0 = millis();
-    while (millis() - t0 < ms) {
-      if (WiFi.status() == WL_CONNECTED) return true;
-      vTaskDelay(pdMS_TO_TICKS(250));
-      Serial.print(".");
-    }
-    return false;
-  };
-
-  Serial.printf("Joining '%s' (WPA3-SAE)...", g_ssid.c_str());
-  bool ok = tryJoin(WIFI_AUTH_WPA3_PSK, true, 12000);
-  Serial.println(ok ? " SUCCESS" : " FAILED");
-
-  if (!ok) {
-    Serial.print("Joining (WPA2-PSK)...");
-    ok = tryJoin(WIFI_AUTH_WPA2_PSK, false, 12000);
-    Serial.println(ok ? " SUCCESS" : " FAILED");
-  }
-
-  if (ok) {
-    g_apMode = false;  // station is now the primary link (AP stays up for setup)
-    Serial.printf("Joined '%s' — IP %s\n", g_ssid.c_str(), WiFi.localIP().toString().c_str());
-    // Stay in AP_STA so 192.168.4.1/setup keeps working for re-provisioning.
-  } else {
-    Serial.println("Join failed — staying in setup AP mode.");
-    esp_wifi_disconnect();
-    wifi_config_t blank;
-    memset(&blank, 0, sizeof(blank));
-    esp_wifi_set_config(WIFI_IF_STA, &blank);
-  }
-
-}
-#endif
 
 void loop() {
   const uint32_t now = millis();
