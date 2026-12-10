@@ -306,11 +306,13 @@ This is an honest list. Please read it before you open an issue.
   protected frames, WPA3 without, then WPA2, with 8 seconds for each. A WPA2
   network therefore takes two attempt lengths before it connects. The app shows
   "joining" during this time.
-- **The first join attempt usually fails on a WPA3 network.** The camera tries
-  WPA3 with protected frames first and the router refuses it (reason 202, then
-  reason 2); the next attempt, WPA3 with protected frames optional, joins. One
-  join therefore takes about 10–20 seconds, and the log shows the failed try
-  before it succeeds.
+- **The router can still refuse a join for no clear reason.** The camera now
+  remembers every security setting that has joined the network before and tries
+  those first, so a normal boot joins in about 2.5 seconds. On the test router
+  one boot out of four still failed every attempt with reason 2 (auth expire)
+  and joined later on its own, so a join can still take 20–40 seconds now and
+  then. Restarting the camera, or sending the details again from the app, fixes
+  it. "Forget this network" also deletes the remembered settings.
 - **The "Sign in to network" window may not appear on a phone.** The camera
   answers the standard check paths (`/generate_204`, `/hotspot-detect.html`,
   `/connecttest.txt`, `/ncsi.txt`) with a redirect to its page, but it runs no

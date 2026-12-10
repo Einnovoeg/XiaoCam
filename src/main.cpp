@@ -657,10 +657,52 @@ static volatile uint32_t g_joinToken = 0;
 static bool g_mdnsStarted = false;
 static void startMdns();
 
-// Tries every security mode a home router may use, in order, and stops at the
-// first that works. The order matters: WPA3-only access points reject a plain
-// WPA2 attempt with AUTH_EXPIRE, and older WPA2 access points reject a WPA3
-// attempt the same way, so one single mode cannot serve both.
+// The security settings that have joined this network before, one bit per
+// attempt, kept in NVS.
+//
+// One router can accept different settings on different boots: on this board
+// WPA3 with protected frames worked on one boot, WPA2 with protected frames on
+// the next, because a refused attempt comes back as reason 202 or 2 depending
+// on timing. Remembering only the last good setting was not enough, so every
+// setting that has ever joined is remembered and tried before the others. The
+// set is only a hint: the full list is still tried, in order, after it.
+static uint8_t g_joinGood = 0;
+static bool g_joinGoodLoaded = false;
+#define JOIN_GOOD_KEY "authok"     // NVS key; 15 characters is the limit
+#define JOIN_OLD_KEY  "authmode"   // single index saved by the first version
+
+// Read the remembered set once per boot. isKey() comes first because getUChar()
+// on a key that is not there writes an error to the log, and the log needs
+// about 700 bytes of stack, which this task does not have to spare.
+static void loadJoinGood() {
+  if (g_joinGoodLoaded) return;
+  g_joinGoodLoaded = true;
+  Preferences prefs;
+  if (!prefs.begin("wificfg", true)) return;
+  if (prefs.isKey(JOIN_GOOD_KEY)) {
+    g_joinGood = prefs.getUChar(JOIN_GOOD_KEY, 0);
+  } else if (prefs.isKey(JOIN_OLD_KEY)) {
+    // Older firmware saved a single index; keep what it learned.
+    const int8_t v = prefs.getChar(JOIN_OLD_KEY, -1);
+    if (v >= 0 && v < 8) g_joinGood = (uint8_t)(1u << v);
+  }
+  prefs.end();
+}
+
+// Write the set back. The value is written only when it changes, so a normal
+// boot does not touch the flash.
+static void saveJoinGood() {
+  Preferences prefs;
+  if (!prefs.begin("wificfg", false)) return;
+  prefs.putUChar(JOIN_GOOD_KEY, g_joinGood);
+  prefs.end();
+}
+
+// Tries every security mode a home router may use, and stops at the first that
+// works. The setting that worked last time is tried first; the rest follow in
+// the fixed order below. The order matters: WPA3-only access points reject a
+// plain WPA2 attempt with AUTH_EXPIRE, and older WPA2 access points reject a
+// WPA3 attempt the same way, so one single mode cannot serve both.
 static bool joinNetwork(const String &ssid, const String &pass, const char *tag) {
   if (ssid.length() == 0) return false;
 
@@ -677,20 +719,39 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     {WIFI_AUTH_OPEN,     false, "open network"},
   };
 
+  loadJoinGood();
+
   const uint32_t token = ++g_joinToken;
   g_joinInProgress = true;
   g_joinError = "";
 
-  for (const Attempt &a : attempts) {
+  // Build the try order: every setting that has worked before, then the rest.
+  const uint8_t total = (uint8_t)(sizeof(attempts) / sizeof(attempts[0]));
+  uint8_t order[sizeof(attempts) / sizeof(attempts[0])];
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < total; i++) {
+    if (g_joinGood & (1u << i)) order[count++] = i;
+  }
+  const uint8_t knownCount = count;
+  for (uint8_t i = 0; i < total; i++) {
+    if (!(g_joinGood & (1u << i))) order[count++] = i;
+  }
+  if (knownCount) {
+    Serial.printf("[wifi] settings that worked before: %u; trying those first\n",
+                  (unsigned)knownCount);
+  }
+
+  for (uint8_t k = 0; k < count; k++) {
+    const Attempt &a = attempts[order[k]];
+    // An open network is only tried when no password was given, and a password
+    // is never sent to an open network.
+    if (a.auth == WIFI_AUTH_OPEN && pass.length() > 0) continue;
+
     // A newer request replaced this one: stop here and leave the state to it.
     if (token != g_joinToken) {
       Serial.println("[wifi] sweep replaced by a newer request");
       return false;
     }
-
-    // An open network is only tried when no password was given, and a password
-    // is never sent to an open network.
-    if (a.auth == WIFI_AUTH_OPEN && pass.length() > 0) continue;
 
     g_lastDiscReason = 0;
     esp_wifi_disconnect();
@@ -717,14 +778,23 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
       continue;
     }
 
-    // 8 s is enough for a home router; the whole sweep still fits in ~40 s.
+    // 8 s. A refused setting answers in about 2 s, but the router that this was
+    // tested on also takes 4-6 s to finish a WPA3 handshake, so a shorter wait
+    // caused failures that the longer one did not. The remembered set above is
+    // what keeps the total short; this wait stays generous.
     const uint32_t t0 = millis();
     while (millis() - t0 < 8000) {
       if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf(" -> joined at %s\n", WiFi.localIP().toString().c_str());
+        Serial.printf(" -> joined at %s after %lu ms\n",
+                      WiFi.localIP().toString().c_str(),
+                      (unsigned long)(millis() - t0));
         if (token == g_joinToken) {
           g_joinInProgress = false;
           g_joinError = "";
+          if (!(g_joinGood & (1u << order[k]))) {   // new setting learned
+            g_joinGood |= (uint8_t)(1u << order[k]);
+            saveJoinGood();
+          }
         }
         startMdns();   // the name works on a real network
         return true;
@@ -732,11 +802,15 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
       if (token != g_joinToken) return false;   // replaced while waiting
       vTaskDelay(pdMS_TO_TICKS(200));
     }
-    Serial.printf(" -> failed (reason %d)\n", (int)g_lastDiscReason);
+    Serial.printf(" -> failed after %lu ms (reason %d)\n",
+                  (unsigned long)(millis() - t0), (int)g_lastDiscReason);
   }
 
   // Report the failure only if nobody asked for a newer network meanwhile.
   if (token == g_joinToken) {
+    // The remembered set is kept on purpose. This router sometimes answers
+    // "auth expire" to a setting that worked a minute ago, and clearing the
+    // set would then throw away what the camera had learned.
     g_joinInProgress = false;
     g_joinError = String("Could not join '") + ssid + "' (reason " + String((int)g_lastDiscReason) + ")";
     Serial.printf("[%s] %s\n", tag, g_joinError.c_str());
