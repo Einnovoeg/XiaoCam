@@ -227,6 +227,7 @@ back arrow to the home screen and the same footer links.
 | `/download?clip=current` | GET | Clip as a `.tar` file |
 | `/scan` | GET | Wi-Fi scan results |
 | `/connect?ssid=…&pass=…` | GET | Save Wi-Fi and restart |
+| `/formatcard` | POST | Erase the card and make a fresh FAT32 filesystem |
 | `/forget` | GET | Delete the saved Wi-Fi name and password, then restart as the `XiaoCam` access point |
 | `/setauth?user=…&pass=…` | POST | Save or clear the device login |
 | `/setcert` | POST | Save a PEM certificate and key, then restart for HTTPS |
@@ -286,14 +287,26 @@ This is an honest list. Please read it before you open an issue.
 - Forgetting a network and joining it again. `/forget` cleared the saved name
   and password, the camera restarted with `No saved credentials — starting
   setup AP.`, and `/connect` with the right password brought it back to
-  10.0.0.52 (serial log: `Saved Wi-Fi credentials for 'PrettyFlyForAWiFi'`,
-  `[wifi] trying 'PrettyFlyForAWiFi' as WPA3-SAE, protected frames required`,
+  10.0.0.52 (serial log: `Saved Wi-Fi credentials for 'YourNetworkName'`,
+  `[wifi] trying 'YourNetworkName' as WPA3-SAE, protected frames required`,
   `-> joined at 10.0.0.52`). The Wi-Fi page shows the new "Forget this
   network" button on a phone.
 - The Bluetooth scan on the Tools page, checked on an Android phone: the
   "Scan Bluetooth" button filled the list with nearby devices after about six
   seconds, each with its address and signal strength, and the scan also worked
   when the phone was on the camera's own access point.
+- **Recording, the clips page and the tar download, with a real card in the
+  slot.** The 64 GB card shipped as exFAT, so the camera saw no usable volume
+  (`f_mount failed: (13) There is no valid FAT volume`); the new "Format the
+  card" button on the Clips page erased it and wrote FAT32, and the status
+  then showed `"sdAvailable":true` at 60350 MB. Recording with motion off,
+  rotation to `rec_001`..`rec_009` at 10-20 s per clip, the `/clips` page, and
+  single-frame download (`/file`, 6728 bytes, valid JPEG) all worked.
+- **The tar download, rewritten.** It streamed with chunked sending, which
+  truncated at 11024 of 15616 bytes and hung the server. It now builds the
+  whole archive in PSRAM first (any clip up to 8 MB) and sends it in one call
+  with a content length. A finished clip downloaded 145920 bytes with 19
+  members, each a real JPEG; the current clip also downloads.
 
 **Known problems and gaps**
 
@@ -301,8 +314,29 @@ This is an honest list. Please read it before you open an issue.
   fixed: two NVS key names were longer than the 15-character NVS limit, so the
   motion threshold and the snapshot switch never saved. The fix is in the
   current source, but it has **not been re-tested on hardware after a reboot**.
-- **Recording, motion and clip download were not tested on hardware** because no
-  SD card was inserted during the last test run.
+- **Recording and clip download were tested on hardware with a card in the
+  slot.** Note that a fresh card of 64 GB or more is exFAT, so the camera
+  reports no card until it is formatted: now there is a "Format the card"
+  button on the Clips page, with a confirm prompt because it erases the card.
+  Formatting gave a 59 GB FAT32 card that mounted cleanly.
+- **The recording path had a bug where every frame save looked like a failure.**
+  A closed file reads as false, so the code that ran after `close()` always took
+  the error path: the frame counter never moved, every frame overwrote
+  `frame_000000.jpg`, and the log filled with "Failed to save frame to SD".
+  Fixed and re-tested: frames count up and land in distinct files.
+- **The tar download used chunked sending and truncated.** `curl` got 11024 of
+  15616 bytes, tar read only two files, and the camera stopped answering until
+  the next request. The archive is now built in PSRAM (capped at 8 MB) and sent
+  in one call with a length, and it completes: a finished clip (`rec_000`)
+  downloaded at 145920 bytes with 19 valid members, each a real JPEG. The
+  same one-send form is now used for single frames on the clips page, whose
+  links also failed before because the page built paths without the leading
+  slash the handlers demanded. A frame of 6728 bytes opened fine in both path
+  forms, and `..` traversal is still refused (HTTP 400).
+- Clip rotation is real: at 10 s per clip rows `rec_000`..`rec_004` appeared in
+  order, and the status counter (`frames`) kept growing (9 then 17 over 8 s).
+  Motion-triggered recording is still untested on hardware; these runs used
+  motion off (`motion_toggle`) so frames were written without movement.
 - **The Flutter app itself was not run on a phone after the move to NimBLE.**
   The handover was checked with a Bluetooth script that makes the same calls
   the app makes (same service, same writes, same order). The app now also asks

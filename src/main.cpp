@@ -472,9 +472,9 @@ static bool           g_httpsActive = false;  // true when port 443 is listening
 static void saveAppSettingsToNVS();
 
 // Number of URI handlers we register (keep in sync with registerHandlers()).
-// 12 pages, 20 API entries (settings and power take two verbs each) and 6
+// 12 pages, 21 API entries (settings and power take two verbs each) and 6
 // captive-portal probes.
-#define XIAOCAM_URI_COUNT 40
+#define XIAOCAM_URI_COUNT 41
 
 // Set to true once an SD card mounts successfully. When false, the camera
 // and web UI still work; recording/motion are skipped and the /clips and
@@ -902,15 +902,20 @@ static bool saveCurrentFrameAsJpg(camera_fb_t* fb) {
   // tasks (HTTP, tar download) touch the card mid-write corrupts FatFS.
   if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) return false;
   File f = SD.open(path, FILE_WRITE);
+  // Remember whether the file opened BEFORE close(). A closed File reads as
+  // false, so testing it after close() made every save look like a failure:
+  // the frame counter never moved, every frame overwrote frame_000000.jpg, and
+  // the log filled with "WARN: Failed to save frame to SD".
+  const bool opened = (bool)f;
   size_t written = 0;
-  if (f) {
+  if (opened) {
     written = f.write(fb->buf, fb->len);
     f.close();
     if (written != fb->len) SD.remove(path);
   }
   xSemaphoreGive(g_sd_mutex);
 
-  if (!f || written != fb->len) return false;
+  if (!opened || written != fb->len) return false;
 
   g_frameCounter++;
   return true;
@@ -936,9 +941,12 @@ static void tarChecksum(char* header) {
   header[155] = ' ';
 }
 
-static bool tarSendHeader(httpd_req_t* req, const char* name, uint32_t size, char typeflag) {
-  char h[512];
-  memset(h, 0, sizeof(h));
+// Write one tar header into dst, which must have 512 bytes.
+// The archive is built in PSRAM and sent in one call: chunked sending stalls on
+// this board and leaves a truncated download behind.
+static void tarBuildHeader(uint8_t* dst, const char* name, uint32_t size, char typeflag) {
+  char* h = (char*)dst;
+  memset(h, 0, 512);
 
   // name (100)
   strncpy(h, name, 100);
@@ -960,57 +968,115 @@ static bool tarSendHeader(httpd_req_t* req, const char* name, uint32_t size, cha
   memcpy(h + 263, "00", 2);
 
   tarChecksum(h);
-
-  return (httpd_resp_send_chunk(req, h, 512) == ESP_OK);
 }
 
-static bool tarSendFile(httpd_req_t* req, const char* tarName, const char* sdPath) {
-  // SD access is serialized per call so a long download does not block the
-  // recorder for its whole duration, but no two tasks touch FatFS at once.
-  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) return false;
-  File f = SD.open(sdPath, FILE_READ);
-  uint32_t size = f ? (uint32_t)f.size() : 0;
-  xSemaphoreGive(g_sd_mutex);
-  if (!f) return false;
+// An archive is built in PSRAM before it is sent, so it has to fit there. 8 MB
+// is about 20 minutes of frames at the defaults.
+#define TAR_MAX_BYTES (8u * 1024u * 1024u)
 
-  if (!tarSendHeader(req, tarName, size, '0')) {
-    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
-      f.close();
-      xSemaphoreGive(g_sd_mutex);
-    }
+// Size of the archive for one clip folder: a 512-byte header plus the padded
+// data of every file, and the two zero blocks that close a tar.
+static bool tarClipSize(const char* clipDir, uint64_t* bytes) {
+  uint64_t total = 1024;
+  int files = 0;
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) return false;
+  File dir = SD.open(clipDir);
+  if (!dir || !dir.isDirectory()) {
+    if (dir) dir.close();
+    xSemaphoreGive(g_sd_mutex);
     return false;
   }
+  File e;
+  while ((e = dir.openNextFile())) {
+    const bool isDir = e.isDirectory();
+    const uint32_t sz = isDir ? 0 : (uint32_t)e.size();
+    e.close();
+    if (isDir) continue;
+    total += 512 + ((uint64_t)(sz + 511u) & ~511ULL);
+    files++;
+  }
+  dir.close();
+  xSemaphoreGive(g_sd_mutex);
+  *bytes = total;
+  return files > 0;
+}
 
-  uint8_t buf[512];
-  uint32_t sent = 0;
-  bool ok = true;
-  while (sent < size) {
-    int n = 0;
-    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) { ok = false; break; }
-    n = f.read(buf, sizeof(buf));
+// Copy one clip folder into out as a tar. Returns the bytes written, or 0 when
+// a file could not be read or the buffer was too small. The card lock is held
+// for one file at a time, so the recorder keeps going during the copy.
+static size_t tarBuildClip(const char* clipDir, uint8_t* out, size_t cap) {
+  size_t used = 0;
+  bool failed = false;      // a short archive must not be sent at all
+  const char* dirName = (clipDir[0] == '/') ? clipDir + 1 : clipDir;
+
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) return 0;
+  File dir = SD.open(clipDir);
+  const bool isDir = dir && dir.isDirectory();
+  if (!isDir && dir) dir.close();
+  xSemaphoreGive(g_sd_mutex);
+  if (!isDir) return 0;
+
+  while (true) {
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) break;
+    File e = dir.openNextFile();
+    const bool have = (bool)e;
+    const bool entryIsDir = have ? e.isDirectory() : false;
+    const uint32_t sz = (have && !entryIsDir) ? (uint32_t)e.size() : 0;
+    String nm = have ? e.name() : String();
+    if (have) e.close();
     xSemaphoreGive(g_sd_mutex);
+    if (!have) break;
+    if (entryIsDir) continue;
 
-    if (n <= 0) { ok = false; break; }
-    if (httpd_resp_send_chunk(req, (const char*)buf, n) != ESP_OK) { ok = false; break; }
-    sent += (uint32_t)n;
+    const size_t padded = ((size_t)sz + 511u) & ~(size_t)511u;
+    if (used + 512 + padded + 1024 > cap) {
+      Serial.println("[sd] tar buffer too small");
+      failed = true;
+      break;
+    }
+
+    // Entry name inside the archive, e.g. "rec_000/frame_000001.jpg".
+    char tarName[64];
+    snprintf(tarName, sizeof(tarName), "%s/%s", dirName, nm.c_str());
+    tarBuildHeader(out + used, tarName, sz, '0');
+    used += 512;
+
+    char path[80];
+    snprintf(path, sizeof(path), "%s/%s", clipDir, nm.c_str());
+    bool copied = false;
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+      File f = SD.open(path, FILE_READ);
+      const bool opened = (bool)f;
+      size_t got = 0;
+      if (opened) {
+        while (got < sz) {
+          int n = f.read(out + used + got, sz - got);
+          if (n <= 0) break;
+          got += (size_t)n;
+        }
+        f.close();
+        copied = (got == sz);
+      }
+      xSemaphoreGive(g_sd_mutex);
+    }
+    if (!copied) {
+      Serial.printf("[sd] tar could not read %s\n", path);
+      failed = true;
+      break;
+    }
+
+    memset(out + used + sz, 0, padded - sz);   // tar data is padded to 512
+    used += padded;
   }
 
   if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
-    f.close();
+    dir.close();
     xSemaphoreGive(g_sd_mutex);
   }
 
-  if (!ok || sent != size) return false;
-
-  // pad to 512 boundary
-  uint32_t pad = (512 - (size % 512)) % 512;
-  if (pad) {
-    char z[512];
-    memset(z, 0, sizeof(z));
-    if (httpd_resp_send_chunk(req, z, pad) != ESP_OK) return false;
-  }
-
-  return true;
+  if (used == 0 || failed) return 0;
+  memset(out + used, 0, 1024);                 // two zero blocks end the tar
+  return used + 1024;
 }
 
 // =========================
@@ -3450,18 +3516,31 @@ static esp_err_t file_handler(httpd_req_t *req) {
   }
 
   // Only ever serve files inside a clip directory (blocks "../" traversal).
-  if (strncmp(path, "/rec_", 5) != 0 || strstr(path, "..") != NULL) {
+  // Accept "rec_000/..." as well as "/rec_000/...": the clips page builds
+  // paths without the leading slash, so the Open links must work as sent.
+  if (strncmp(path, "rec_", 4) != 0 && strncmp(path, "/rec_", 5) != 0) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid path");
     return ESP_FAIL;
+  }
+  if (strstr(path, "..") != NULL) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid path");
+    return ESP_FAIL;
+  }
+  char sdPath[144];
+  if (path[0] == '/') {
+    strncpy(sdPath, path, sizeof(sdPath) - 1);
+    sdPath[sizeof(sdPath) - 1] = '\0';
+  } else {
+    snprintf(sdPath, sizeof(sdPath), "/%s", path);
   }
 
   if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Busy");
     return ESP_FAIL;
   }
-  bool exists = SD.exists(path);
+  bool exists = SD.exists(sdPath);
   File f;
-  if (exists) f = SD.open(path, FILE_READ);
+  if (exists) f = SD.open(sdPath, FILE_READ);
   xSemaphoreGive(g_sd_mutex);
 
   if (!exists) {
@@ -3476,22 +3555,34 @@ static esp_err_t file_handler(httpd_req_t *req) {
 
   httpd_resp_set_type(req, "image/jpeg");
 
-  uint8_t buf[1024];
-  while (true) {
+  // Send in one call from a PSRAM buffer. Chunked sending stalls on this
+  // board; one send with a known length always completes.
+  const uint32_t size = (uint32_t)f.size();
+  uint8_t* buf = (uint8_t*)ps_malloc(size ? size : 1);
+  if (!buf) {
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { f.close(); xSemaphoreGive(g_sd_mutex); }
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Not enough memory");
+    return ESP_FAIL;
+  }
+  uint32_t got = 0;
+  bool ok = true;
+  while (got < size) {
     int n = 0;
-    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) break;
-    n = f.read(buf, sizeof(buf));
+    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) { ok = false; break; }
+    n = f.read(buf + got, size - got);
     xSemaphoreGive(g_sd_mutex);
-    if (n <= 0) break;
-    if (httpd_resp_send_chunk(req, (const char*)buf, n) != ESP_OK) {
-      if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { f.close(); xSemaphoreGive(g_sd_mutex); }
-      httpd_resp_sendstr_chunk(req, NULL);
-      return ESP_FAIL;
-    }
+    if (n <= 0) { ok = false; break; }
+    got += (uint32_t)n;
   }
   if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { f.close(); xSemaphoreGive(g_sd_mutex); }
-  httpd_resp_send_chunk(req, NULL, 0);
-  return ESP_OK;
+  if (!ok || got != size) {
+    free(buf);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Read failed");
+    return ESP_FAIL;
+  }
+  const esp_err_t sent = httpd_resp_send(req, (const char*)buf, size);
+  free(buf);
+  return sent;
 }
 
 static esp_err_t download_handler(httpd_req_t* req) {
@@ -3523,10 +3614,16 @@ static esp_err_t download_handler(httpd_req_t* req) {
     return ESP_FAIL;
   }
 
-  if (!clipDir.startsWith("/rec_")) {
+  // Accept "rec_000" too: the clips page builds the download link that way.
+  if (!clipDir.startsWith("rec_") && !clipDir.startsWith("/rec_")) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid clip");
     return ESP_FAIL;
   }
+  if (clipDir.indexOf("..") >= 0 || clipDir.indexOf('/') != clipDir.lastIndexOf('/')) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid clip");
+    return ESP_FAIL;
+  }
+  if (!clipDir.startsWith("/")) clipDir = "/" + clipDir;   // one plain form inside
 
   if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Busy");
@@ -3540,58 +3637,41 @@ static esp_err_t download_handler(httpd_req_t* req) {
     return ESP_FAIL;
   }
 
-  // Content disposition for download
-  String fname = clipDir.substring(1) + ".tar"; // "rec_000.tar"
-  String disp = "attachment; filename=\"" + fname + "\"";
-
-  httpd_resp_set_type(req, "application/x-tar");
-  httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
-
-  bool dirOpened = false;
-  File dir;
-  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
-    dir = SD.open(clipDir.c_str());
-    dirOpened = (bool)dir && dir.isDirectory();
-    if (!dirOpened && dir) dir.close();
-    xSemaphoreGive(g_sd_mutex);
+  uint64_t need = 0;
+  if (!tarClipSize(clipDir.c_str(), &need)) {
+    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "This clip has no frames yet");
+    return ESP_FAIL;
   }
-  if (!dirOpened) {
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Open dir failed");
+  need += 512;   // one spare header, in case a frame lands during the copy
+  if (need > TAR_MAX_BYTES) {
+    httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE,
+                        "This clip is too big for one download. Use a shorter clip length.");
     return ESP_FAIL;
   }
 
-  // Stream all files in the clip directory into tar
-  while (true) {
-    if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) break;
-    File e = dir.openNextFile();
-    const bool haveEntry = (bool)e;
-    const bool isDir = haveEntry ? e.isDirectory() : false;
-    String nm = haveEntry ? e.name() : String();
-    if (haveEntry) e.close();
-    if (!haveEntry) { xSemaphoreGive(g_sd_mutex); break; }
-    xSemaphoreGive(g_sd_mutex);
-    if (isDir) continue;
-
-    // create tar path like "rec_000/frame_000001.jpg"
-    String tarName = clipDir.substring(1) + "/" + nm;
-    String sdPath  = clipDir + "/" + nm;
-
-    if (!tarSendFile(req, tarName.c_str(), sdPath.c_str())) {
-      if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { dir.close(); xSemaphoreGive(g_sd_mutex); }
-      httpd_resp_sendstr_chunk(req, NULL);
-      return ESP_FAIL;
-    }
+  uint8_t* tar = (uint8_t*)ps_malloc((size_t)need);
+  if (!tar) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Not enough memory");
+    return ESP_FAIL;
   }
-  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) { dir.close(); xSemaphoreGive(g_sd_mutex); }
+  const size_t len = tarBuildClip(clipDir.c_str(), tar, (size_t)need);
+  if (len == 0) {
+    free(tar);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                        "The archive could not be built. Stop recording and try again.");
+    return ESP_FAIL;
+  }
 
-  // Two 512-byte zero blocks = end of tar
-  char z[512];
-  memset(z, 0, sizeof(z));
-  if (httpd_resp_send_chunk(req, z, 512) != ESP_OK) return ESP_FAIL;
-  if (httpd_resp_send_chunk(req, z, 512) != ESP_OK) return ESP_FAIL;
-
-  httpd_resp_send_chunk(req, NULL, 0);
-  return ESP_OK;
+  // One send with a known length: the browser shows a size and the download
+  // cannot end early, which chunked sending did here.
+  String fname = clipDir.substring(1) + ".tar";   // "rec_000.tar"
+  String disp = "attachment; filename=\"" + fname + "\"";
+  httpd_resp_set_type(req, "application/x-tar");
+  httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+  const esp_err_t sent = httpd_resp_send(req, (const char*)tar, len);
+  free(tar);
+  Serial.printf("[sd] sent %s, %u bytes\n", fname.c_str(), (unsigned)len);
+  return sent;
 }
 
 // GET /clips -> browse the clip folders on the SD card.
@@ -3605,11 +3685,32 @@ static esp_err_t clips_handler(httpd_req_t *req) {
   if (!g_sdAvailable) {
     pageAddStr(R"html(<section class="panel">
       <p class="sub" style="margin:0"><b style="color:var(--ink)">No microSD card found.</b><br>
-      Insert a card formatted as FAT32 (8-32 GB works best) and reboot the camera.
-      Live view and settings still work without a card.</p>
+      Insert a card and press the button below. A card of 64 GB or more arrives
+      as exFAT, which the camera cannot read, so it says "no card" until it is
+      formatted. Live view and settings still work without a card.</p>
+      <div class="bar-buttons">
+        <button class="primary" onclick="formatCard()" title="Erase the card and make a fresh FAT32 filesystem on it">Format the card</button>
+      </div>
+      <div id="fmsg" class="msgline" role="status" aria-live="polite"></div>
     </section>
     <nav class="links"><a href="/">Home</a><a href="/live">Live view</a></nav>
     )html");
+    pageAddStr(R"html(<script>
+(function(){
+  "use strict";
+  window.formatCard = async function(){
+    if (!confirm("Erase the card and make a fresh FAT32 filesystem? Everything on the card is lost.")) return;
+    XC.msg("Formatting… this takes a few seconds.");
+    try{
+      const r = await fetch("/formatcard", {method:"POST", credentials:"same-origin"});
+      const text = await r.text();
+      XC.msg(text || (r.ok ? "Card formatted." : "Format failed."), r.ok ? "ok" : "err");
+      if (r.ok) setTimeout(function(){ location.reload(); }, 1200);
+    }catch(e){ XC.msg("Format failed. " + e.message, "err"); }
+  };
+})();
+</script>
+)html");
     return pageEnd(req, NULL);
   }
 
@@ -3914,6 +4015,64 @@ static esp_err_t connect_handler(httpd_req_t *req) {
   vTaskDelay(pdMS_TO_TICKS(1200));
   ESP.restart();
   return ESP_OK;
+}
+
+// POST /formatcard -> erase the card and make a fresh FAT32 filesystem.
+//
+// A new card of 64 GB or more arrives as exFAT, which this board cannot read,
+// so the camera reports "no card" and recording stays off. Without this action
+// the only fix is to take the card out and format it on a computer. The work is
+// done by the SD library: it runs f_mkfs when the mount fails, which is exactly
+// that case. Everything on the card is lost, so the page asks first.
+static esp_err_t format_card_handler(httpd_req_t *req) {
+  if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
+
+  Serial.println("[sd] format requested; erasing the card");
+
+  // Stop the recorder from touching the card while it is rebuilt.
+  const bool hadCard = g_sdAvailable;
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) != pdTRUE) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Card is busy");
+    return ESP_FAIL;
+  }
+  // End the earlier attempt in both cases. After a failed mount at boot the
+  // card is still marked as started, and a second begin() then does nothing.
+  (void)hadCard;
+  SD.end();
+  g_sdAvailable = false;
+  const bool ok = SD.begin(SD_CS, SPI, 4000000, "/sd", 5, /*format_if_empty=*/true);
+  const uint64_t mb = ok ? SD.cardSize() / (1024ULL * 1024ULL) : 0;
+  if (ok) SD.end();          // mount again in the normal way below
+  xSemaphoreGive(g_sd_mutex);
+
+  if (!ok) {
+    Serial.println("[sd] format failed");
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                        "The card did not answer. Check that it is pushed in, then try again.");
+    return ESP_FAIL;
+  }
+
+  // Mount the fresh filesystem and make the first clip folder.
+  bool mounted = false;
+  if (xSemaphoreTake(g_sd_mutex, portMAX_DELAY) == pdTRUE) {
+    mounted = SD.begin(SD_CS, SPI, 4000000, "/sd", 5);
+    xSemaphoreGive(g_sd_mutex);
+  }
+  g_sdAvailable = mounted;
+  if (!mounted) {
+    Serial.println("[sd] the card formatted but did not mount again; reboot");
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                        "The card was formatted but did not mount. Restart the camera.");
+    return ESP_FAIL;
+  }
+
+  startNewClip(0);
+  Serial.printf("[sd] card formatted: %llu MB, recording enabled\n", (unsigned long long)mb);
+
+  char msg[96];
+  snprintf(msg, sizeof(msg), "Card formatted: %llu MB. Recording is on.", (unsigned long long)mb);
+  httpd_resp_set_type(req, "text/plain");
+  return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
 }
 
 // GET /forget  -> delete the network name and password, then restart.
@@ -4400,6 +4559,8 @@ static void registerHandlers(httpd_handle_t server) {
     { .uri="/settings",  .method=HTTP_POST, .handler=settings_handler, .user_ctx=NULL },
     { .uri="/scan",      .method=HTTP_GET, .handler=scan_handler,      .user_ctx=NULL },
     { .uri="/connect",   .method=HTTP_GET, .handler=connect_handler,   .user_ctx=NULL },
+    // Erases the card and makes a fresh FAT32 filesystem on it.
+    { .uri="/formatcard", .method=HTTP_POST, .handler=format_card_handler, .user_ctx=NULL },
     // Deletes the stored network name and password, then restarts.
     { .uri="/forget",    .method=HTTP_GET, .handler=forget_handler,    .user_ctx=NULL },
     { .uri="/setauth",   .method=HTTP_POST, .handler=setauth_handler,  .user_ctx=NULL },
@@ -4707,11 +4868,27 @@ void setup() {
   // SD init (SPI) — failure is non-fatal; camera + web UI still work.
   SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
   if (!SD.begin(SD_CS)) {
-    Serial.println("SD init failed. Recording/clip browser disabled; streaming and controls still work.");
-    Serial.println("Insert a FAT32 microSD card and reboot to enable recording.");
+    // Say more than "failed". A card that is in the slot but formatted exFAT or
+    // NTFS fails here too, and that looks the same as no card at all.
+    const uint8_t cardType = (uint8_t)SD.cardType();
+    unsigned long long cardMb = SD.cardSize() / (1024ULL * 1024ULL);
+    Serial.printf("SD init failed (card type %u, %llu MB). Recording/clip browser disabled; streaming and controls still work.\n",
+                  (unsigned)cardType, cardMb);
+    // The type reads 0 after a failed mount even when a card answered, so both
+    // cases have to be named. The mount error above says which one it was:
+    // "no valid FAT volume" means the card is there but exFAT, NTFS or blank.
+    if (cardType == CARD_NONE) {
+      Serial.println("Either no card is in the slot, or the card has no FAT32 filesystem (exFAT, NTFS or blank).");
+      Serial.println("Use a card formatted as FAT32, then reboot.");
+    } else {
+      Serial.printf("Card type %u without a FAT32 filesystem. Format it as FAT32 and reboot.\n",
+                    (unsigned)cardType);
+    }
     g_sdAvailable = false;
   } else {
-    Serial.println("SD card mounted.");
+    Serial.printf("SD card mounted: %llu MB total, %llu MB free.\n",
+                  SD.totalBytes() / (1024ULL * 1024ULL),
+                  (SD.totalBytes() - SD.usedBytes()) / (1024ULL * 1024ULL));
     g_sdAvailable = true;
   }
 
