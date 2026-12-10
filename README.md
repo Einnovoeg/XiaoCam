@@ -276,9 +276,10 @@ This is an honest list. Please read it before you open an issue.
   `{"connected":true,"ip":"10.0.0.52",...}` on `0xA0A6` and answered on that
   address. A second pair of writes sent during the first join took over
   cleanly, with no left-over error message.
-- The Bluetooth scan on the Tools page (`/blescan?seconds=6`) listed 15 nearby
-  devices in one 6 s scan. Many of them show as `(no name)`; that is normal for
-  devices that do not put a name in their advertisement.
+- The Bluetooth scan on the Tools page, checked on an Android phone: the
+  "Scan Bluetooth" button filled the list with nearby devices after about six
+  seconds, each with its address and signal strength, and the scan also worked
+  when the phone was on the camera's own access point.
 
 **Known problems and gaps**
 
@@ -297,6 +298,10 @@ This is an honest list. Please read it before you open an issue.
   protected frames, WPA3 without, then WPA2, with 8 seconds for each. A WPA2
   network therefore takes two attempt lengths before it connects. The app shows
   "joining" during this time.
+- **Most entries in the Bluetooth list show `(no name)`.** Many devices, and
+  phones in particular, send only a changing address and no name, so the list
+  shows the address and the signal strength. A few devices give a name
+  (`KeyLinkerBLE-...`, for example).
 - **Access points that need a hidden network or a strange security mode may
   still fail.** The camera only tries WPA3 and WPA2 (and open networks) and
   reports the driver's reason code when all of them fail.
