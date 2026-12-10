@@ -269,6 +269,16 @@ This is an honest list. Please read it before you open an issue.
 - An Android phone joined `XiaoCam`, got an address and fetched `/status`; the
   network probe answers with a redirect, so the phone offers "Sign in to
   network" instead of dropping the access point
+- The Bluetooth handover after the move to NimBLE. A Bluetooth client on a
+  laptop found `XiaoCam`, connected, saw the service `0xA0A0` with all seven
+  characteristics, and wrote a network name to `0xA0A5` and a password to
+  `0xA0A7`. The camera started joining, published
+  `{"connected":true,"ip":"10.0.0.52",...}` on `0xA0A6` and answered on that
+  address. A second pair of writes sent during the first join took over
+  cleanly, with no left-over error message.
+- The Bluetooth scan on the Tools page (`/blescan?seconds=6`) listed 15 nearby
+  devices in one 6 s scan. Many of them show as `(no name)`; that is normal for
+  devices that do not put a name in their advertisement.
 
 **Known problems and gaps**
 
@@ -278,17 +288,18 @@ This is an honest list. Please read it before you open an issue.
   current source, but it has **not been re-tested on hardware after a reboot**.
 - **Recording, motion and clip download were not tested on hardware** because no
   SD card was inserted during the last test run.
-- **The BLE handover has not been re-tested since the move to NimBLE.** The
-  service starts and advertises (seen on the serial log), but no phone app has
-  written a network name over it after the change. If the app finds the camera
-  but the join does nothing, this is the first place to look.
-- **The Bluetooth scan on the Tools page returned an empty list on the test
-  board.** It runs without an error, but no nearby device was listed, so treat
-  it as untested.
-- **The Wi-Fi join to a WPA3 network still failed on the test router.** Reason
-  202 (SAE hash-to-element) and reason 2 (auth expire) came back, and the saved
-  password for that network may also be out of date. Use a WPA2 network, or
-  change the password in the camera's settings and try again.
+- **The Flutter app itself was not run on a phone after the move to NimBLE.**
+  The handover was checked with a Bluetooth script that makes the same calls
+  the app makes (same service, same writes, same order). The app now also asks
+  for a 185-byte packet before it looks for the service, so a long Wi-Fi
+  password fits in one write, but that change has not been tried on a phone.
+- **A Wi-Fi join can take up to about 40 seconds.** The camera tries WPA3 with
+  protected frames, WPA3 without, then WPA2, with 8 seconds for each. A WPA2
+  network therefore takes two attempt lengths before it connects. The app shows
+  "joining" during this time.
+- **Access points that need a hidden network or a strange security mode may
+  still fail.** The camera only tries WPA3 and WPA2 (and open networks) and
+  reports the driver's reason code when all of them fail.
 - **A device login password of 64 characters or more locks you out.** The value
   is saved in full but compared against only the first 63 characters, so the
   login never matches. Use a shorter password until this is fixed.

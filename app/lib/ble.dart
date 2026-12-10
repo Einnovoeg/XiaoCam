@@ -144,6 +144,16 @@ class BleCamera {
     _device = device;
     await device.connect(timeout: const Duration(seconds: 12));
 
+    // Android starts with a 23-byte packet, so a Wi-Fi password longer than
+    // about 17 characters would need a long write. Ask for a bigger packet
+    // first; the firmware asks for 185 too, and the phone decides the final
+    // value. iOS sets this itself, so a failure here is harmless.
+    try {
+      await device.requestMtu(185);
+    } catch (_) {
+      // Keep going: short passwords still fit.
+    }
+
     final services = await device.discoverServices();
     BluetoothService? service;
     for (final s in services) {

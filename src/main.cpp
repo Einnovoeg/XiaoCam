@@ -632,6 +632,14 @@ static volatile int g_lastDiscReason = 0;
 static volatile bool g_joinInProgress = false;
 static String g_joinError;
 
+// Counter of join requests. A join sweep can run for tens of seconds, and a
+// second request (the user fixed a typo and pressed Send again) arrives while
+// the first one is still running. Each sweep takes its own number and touches
+// the shared state only while that number is still the newest one; otherwise a
+// late, failed sweep would report "could not join" for a network the camera has
+// already left, or report itself done while a newer join is still working.
+static volatile uint32_t g_joinToken = 0;
+
 // Set once mDNS is running. The name is started only when the camera is a
 // client on a home network: on its own access point the address is always
 // 192.168.4.1, and the 6 KB that mDNS takes are needed for serving pages.
@@ -658,10 +666,17 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     {WIFI_AUTH_OPEN,     false, "open network"},
   };
 
+  const uint32_t token = ++g_joinToken;
   g_joinInProgress = true;
   g_joinError = "";
 
   for (const Attempt &a : attempts) {
+    // A newer request replaced this one: stop here and leave the state to it.
+    if (token != g_joinToken) {
+      Serial.println("[wifi] sweep replaced by a newer request");
+      return false;
+    }
+
     // An open network is only tried when no password was given, and a password
     // is never sent to an open network.
     if (a.auth == WIFI_AUTH_OPEN && pass.length() > 0) continue;
@@ -696,18 +711,25 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     while (millis() - t0 < 8000) {
       if (WiFi.status() == WL_CONNECTED) {
         Serial.printf(" -> joined at %s\n", WiFi.localIP().toString().c_str());
-        g_joinInProgress = false;
+        if (token == g_joinToken) {
+          g_joinInProgress = false;
+          g_joinError = "";
+        }
         startMdns();   // the name works on a real network
         return true;
       }
+      if (token != g_joinToken) return false;   // replaced while waiting
       vTaskDelay(pdMS_TO_TICKS(200));
     }
     Serial.printf(" -> failed (reason %d)\n", (int)g_lastDiscReason);
   }
 
-  g_joinInProgress = false;
-  g_joinError = String("Could not join '") + ssid + "' (reason " + String((int)g_lastDiscReason) + ")";
-  Serial.printf("[%s] %s\n", tag, g_joinError.c_str());
+  // Report the failure only if nobody asked for a newer network meanwhile.
+  if (token == g_joinToken) {
+    g_joinInProgress = false;
+    g_joinError = String("Could not join '") + ssid + "' (reason " + String((int)g_lastDiscReason) + ")";
+    Serial.printf("[%s] %s\n", tag, g_joinError.c_str());
+  }
   return false;
 }
 
@@ -729,6 +751,9 @@ static void bleJoinTask(void *arg) {
 
   if (joinNetwork(ssid, pass, "ble")) {
     g_apMode = false;       // station is the primary link now
+  } else if (g_joinInProgress) {
+    // The app sent another pair while this one was running; that one reports.
+    Serial.println("[ble] a newer join request took over");
   } else {
     Serial.println("[ble] access point stays up for another try");
   }
@@ -2137,12 +2162,28 @@ static esp_err_t blescan_handler(httpd_req_t *req) {
 
   // NimBLE starts a scan and hands out the collected results separately; the
   // old POINTER to results no longer exists.
-  if (!scan->start((uint32_t)seconds, /*is_continue=*/false)) {
+  // The length is in MILLISECONDS. With the number of seconds here a 6-second
+  // scan lasted 6 ms, so the list was always empty after the NimBLE move.
+  if (!scan->start((uint32_t)seconds * 1000, /*is_continue=*/false)) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Bluetooth scan did not start");
     return ESP_FAIL;
   }
+
+  // start() only asks the radio to scan and returns at once; the old Bluedroid
+  // call sat still for the whole scan. Collecting the results straight away
+  // therefore always gave an empty list. Wait for the scan to end instead.
+  const uint32_t scanStart = millis();
+  const uint32_t limit = (uint32_t)seconds * 1000 + 2000;
+  while (scan->isScanning() && (uint32_t)(millis() - scanStart) < limit) {
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  if (scan->isScanning()) scan->stop();   // the driver did not stop by itself
+
   BLEScanResults found = scan->getResults();
   const int seen = found.getCount();
+  // One line per request: the page shows the list, the serial log shows whether
+  // the radio scanned at all when the list comes back empty.
+  Serial.printf("[ble] scan %d s finished, %d device(s)\n", seconds, seen);
 
   String json = "[";
   int written = 0;
@@ -4708,6 +4749,10 @@ static void staConnectTask(void* arg) {
 
   if (joinNetwork(g_ssid, g_pass, "boot")) {
     g_apMode = false;   // station is now the primary link (AP stays up for setup)
+  } else if (g_joinInProgress) {
+    // The phone or the web page sent new details while this sweep was running.
+    // Clearing the station config here would cancel the newer attempt.
+    Serial.println("Boot join replaced by a newer request.");
   } else {
     Serial.println("Join failed - staying in setup AP mode.");
     esp_wifi_disconnect();
