@@ -18,7 +18,10 @@ from a phone with no cable and no app.
 
 - MJPEG live stream in the browser (`/stream`)
 - Records JPEG frames to a microSD card in numbered clip folders (`rec_000` … `rec_009`)
-- Motion detection: records only while something moves, then keeps recording for 10 seconds
+- Motion detection: records only while something moves, then keeps recording for 10 seconds.
+  A check counts as motion only when the average change passes the threshold,
+  at least 2% of pixels jump by 32 grey levels or more, and that holds for
+  two checks in a row, so a light change does not start a recording.
 - Protects one clip from being overwritten
 - Downloads a whole clip as a `.tar` file with one click
 - Single JPEG still from `/capture` for apps, with or without an SD card
@@ -335,8 +338,16 @@ This is an honest list. Please read it before you open an issue.
   forms, and `..` traversal is still refused (HTTP 400).
 - Clip rotation is real: at 10 s per clip rows `rec_000`..`rec_004` appeared in
   order, and the status counter (`frames`) kept growing (9 then 17 over 8 s).
-  Motion-triggered recording is still untested on hardware; these runs used
-  motion off (`motion_toggle`) so frames were written without movement.
+  Motion-triggered recording was tested on hardware with motion on: movement
+  did start recording, but so did an idle, empty desk. The "hold" time
+  (`motionUntil`) kept moving, so `rec_001` accumulated 748 frames with
+  nothing in the room. The cause: the first frame after each switch to the
+  small grey picture is stale, the settle wait was only 10 ms, and the old
+  baseline blend updated only every second byte, so half of it never changed.
+  That is fixed in this source: throw away the first frame after each switch,
+  wait 40 ms, count pixels that jumped by 32 grey levels or more, need two
+  qualifying checks in a row, and take the whole frame as the new baseline.
+  It has **not been re-tested on hardware** since.
 - **The Flutter app itself was not run on a phone after the move to NimBLE.**
   The handover was checked with a Bluetooth script that makes the same calls
   the app makes (same service, same writes, same order). The app now also asks

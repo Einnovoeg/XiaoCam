@@ -431,6 +431,16 @@ static const int CAMERA_FB_COUNT          = 2;
 static const uint32_t MOTION_CHECK_MS    = 250;            // how often to check
 static uint32_t MOTION_THRESHOLD         = 18;             // higher = less sensitive
 static const uint32_t POST_MOTION_MS     = 10UL * 1000UL;  // keep recording this long after motion stops
+// A check counts as motion only when the average change passes
+// MOTION_THRESHOLD *and* at least this share of pixels jumped by at least
+// MOTION_CHANGED_DELTA grey levels, on MOTION_STREAK_NEEDED checks in a row.
+// A lighting or exposure shift moves the average but barely any single pixel
+// jumps that far; a hand in front of the lens does both, for many checks in
+// a row. On the bench the looser rule fired again and again at an idle,
+// empty desk, so the extra conditions are what keep the camera quiet.
+static const uint8_t  MOTION_CHANGED_DELTA = 32;  // one pixel must jump by this much (0-255)
+static const uint8_t  MOTION_CHANGED_PCT   = 2;   // ...and at least this percent of pixels must jump
+static const uint8_t  MOTION_STREAK_NEEDED = 2;   // qualifying checks in a row before motion counts
 
 // Motion capture mode (for detection only)
 static const framesize_t MOTION_FRAMESIZE = FRAMESIZE_QQVGA; // 160x120
@@ -489,6 +499,7 @@ static uint32_t g_frameCounter     = 0;
 
 static uint32_t g_lastMotionCheckMs = 0;
 static uint32_t g_motionActiveUntil = 0;
+static uint8_t  g_motionStreak      = 0;  // qualifying motion checks in a row (see MOTION_STREAK_NEEDED)
 
 static char g_currentClipDir[16] = {0}; // "/rec_000"
 
@@ -1211,12 +1222,22 @@ static bool motionCheckAndUpdate(uint32_t nowMs) {
     xSemaphoreGive(g_cam_mutex);
     return false;
   }
-  // Release lock while the sensor settles (delay blocks the task)
+  // Release lock while the sensor settles (delay blocks the task). 40 ms,
+  // not 10 ms: 10 ms after a format change the OV3660 can still hand back a
+  // half-settled frame, and a half-settled frame diffs like movement.
   xSemaphoreGive(g_cam_mutex);
-  delay(10);
+  delay(40);
 
-  // Grab a grayscale frame while holding the lock (no concurrent grab)
+  // Grab a grayscale frame while holding the lock (no concurrent grab).
+  // The first frame after a format change is thrown away: the sensor is
+  // still settling and the driver can hand back a stale or half-built
+  // frame, which diffed against the last good frame looks exactly like
+  // movement. That stale frame is what made motion fire again and again
+  // with nobody in the room. One throwaway frame after every switch
+  // removes that error.
   if (xSemaphoreTake(g_cam_mutex, portMAX_DELAY) != pdTRUE) return false;
+  camera_fb_t* stale = esp_camera_fb_get();
+  if (stale) esp_camera_fb_return(stale);
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     // Restore JPEG mode and release
@@ -1236,28 +1257,36 @@ static bool motionCheckAndUpdate(uint32_t nowMs) {
         g_prevGrayLen = fb->len;
       }
     } else if (g_prevGrayLen == fb->len) {
-      // Compute mean absolute difference (fast)
+      // Sample every 2 bytes to reduce CPU (still works). Count the pixels
+      // that changed a lot as well as the average change; the verdict below
+      // needs both (see MOTION_CHANGED_DELTA).
       uint32_t sad = 0;
-      const uint8_t* cur = fb->buf;
+      uint32_t changed = 0;
+      const uint8_t* cur2 = fb->buf;
       const uint8_t* prev = g_prevGray;
 
-      // sample every 2 bytes to reduce CPU (still works)
       for (size_t i = 0; i < fb->len; i += 2) {
-        int d = (int)cur[i] - (int)prev[i];
+        int d = (int)cur2[i] - (int)prev[i];
         if (d < 0) d = -d;
         sad += (uint32_t)d;
+        if (d >= MOTION_CHANGED_DELTA) changed++;
       }
 
       uint32_t samples = (uint32_t)(fb->len / 2);
       uint32_t meanDiff = (samples > 0) ? (sad / samples) : 0;
 
-      if (meanDiff >= MOTION_THRESHOLD) motion = true;
-
-      // update baseline slowly (helps lighting changes)
-      // blend: prev = (prev*3 + cur)/4
-      for (size_t i = 0; i < fb->len; i += 2) {
-        g_prevGray[i] = (uint8_t)((((uint16_t)g_prevGray[i]) * 3 + cur[i]) / 4);
+      if (meanDiff >= MOTION_THRESHOLD &&
+          samples > 0 && (uint64_t)changed * 100 >= (uint64_t)samples * MOTION_CHANGED_PCT) {
+        motion = true;
       }
+
+      // The baseline becomes this frame, in full. The old quarter-blend
+      // updated only every second byte, so the other half of the baseline
+      // stayed at the very first frame forever and kept arguing with the
+      // sensor; a steady light change also took many checks to absorb and
+      // fired motion the whole time. Taking the whole frame as the new
+      // baseline absorbs a light step in one check.
+      memcpy(g_prevGray, cur2, fb->len);
     } else {
       // length mismatch: re-init
       free(g_prevGray);
@@ -1280,8 +1309,18 @@ static bool motionCheckAndUpdate(uint32_t nowMs) {
     delay(10);
   }
 
+  // One odd check must not start recording (a frame that slipped through
+  // despite the discard above, a light flicker). Motion counts only after
+  // MOTION_STREAK_NEEDED qualifying checks in a row; a real hand stays for
+  // seconds, so it passes easily. Any quiet check resets the streak, and a
+  // quiet check also ends a recording through the POST_MOTION_MS window
+  // expiring on its own.
   if (motion) {
-    g_motionActiveUntil = nowMs + POST_MOTION_MS;
+    if (++g_motionStreak >= MOTION_STREAK_NEEDED) {
+      g_motionActiveUntil = nowMs + POST_MOTION_MS;
+    }
+  } else {
+    g_motionStreak = 0;
   }
 
   return motion;
