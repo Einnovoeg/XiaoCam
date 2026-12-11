@@ -2,6 +2,8 @@
 
 ![XiaoCam icon](assets/icon.png)
 
+[![Add to Obtainium](assets/badge_obtainium.png)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.xiaocam.app%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FEinnovoeg%2FXiaoCam%22%2C%22author%22%3A%22Einnovoeg%22%2C%22name%22%3A%22XiaoCam%22%2C%22preferredApkIndex%22%3A0%2C%22additionalSettings%22%3A%22%7B%5C%22apkFilterRegEx%5C%22%3A%5C%22xiaocam.%2A%5C%5C%5C%5C.apk%24%5C%22%2C%5C%22autoApkFilterByArch%5C%22%3Atrue%2C%5C%22ignoreVersionDetection%5C%22%3Afalse%2C%5C%22note%5C%22%3A%5C%22%5C%22%7D%22%7D)
+
 XiaoCam turns a **Seeed Studio XIAO ESP32-S3 Sense** into a small network camera.
 It streams live video, records JPEG frames to a microSD card, records only when
 something moves, and gives you a web page that works on a phone and on a
@@ -20,8 +22,9 @@ from a phone with no cable and no app.
 - Records JPEG frames to a microSD card in numbered clip folders (`rec_000` … `rec_009`)
 - Motion detection: records only while something moves, then keeps recording for 10 seconds.
   A check counts as motion only when the average change passes the threshold,
-  at least 2% of pixels jump by 32 grey levels or more, and that holds for
-  two checks in a row, so a light change does not start a recording.
+  at least 5% of pixels jump by 32 grey levels or more, and that holds for
+  two checks in a row after a short quiet spell first, so a light change or
+  sensor noise does not start a recording.
 - Protects one clip from being overwritten
 - Downloads a whole clip as a `.tar` file with one click
 - Single JPEG still from `/capture` for apps, with or without an SD card
@@ -284,15 +287,15 @@ This is an honest list. Please read it before you open an issue.
   laptop found `XiaoCam`, connected, saw the service `0xA0A0` with all seven
   characteristics, and wrote a network name to `0xA0A5` and a password to
   `0xA0A7`. The camera started joining, published
-  `{"connected":true,"ip":"10.0.0.52",...}` on `0xA0A6` and answered on that
+  `{"connected":true,"ip":"192.168.x.x",...}` on `0xA0A6` and answered on that
   address. A second pair of writes sent during the first join took over
   cleanly, with no left-over error message.
 - Forgetting a network and joining it again. `/forget` cleared the saved name
   and password, the camera restarted with `No saved credentials — starting
   setup AP.`, and `/connect` with the right password brought it back to
-  10.0.0.52 (serial log: `Saved Wi-Fi credentials for 'YourNetworkName'`,
+  192.168.x.x (serial log: `Saved Wi-Fi credentials for 'YourNetworkName'`,
   `[wifi] trying 'YourNetworkName' as WPA3-SAE, protected frames required`,
-  `-> joined at 10.0.0.52`). The Wi-Fi page shows the new "Forget this
+  `-> joined at 192.168.x.x`). The Wi-Fi page shows the new "Forget this
   network" button on a phone.
 - The Bluetooth scan on the Tools page, checked on an Android phone: the
   "Scan Bluetooth" button filled the list with nearby devices after about six
@@ -347,7 +350,20 @@ This is an honest list. Please read it before you open an issue.
   That is fixed in this source: throw away the first frame after each switch,
   wait 40 ms, count pixels that jumped by 32 grey levels or more, need two
   qualifying checks in a row, and take the whole frame as the new baseline.
-  It has **not been re-tested on hardware** since.
+  That first fix (commit `71d9b5a`) was then flashed and tried on hardware:
+  at an idle, empty desk it **still fired repeatedly** (`motionUntil` kept
+  refreshing, frames kept climbing) even with the threshold set to 40, so
+  that fix alone was not enough. The current source raises the share gate
+  from 2% to 5% and adds a quiet-start rule (12 quiet checks, about 3 seconds,
+  must pass before a motion window may open; the window then stays open while
+  motion continues), plus a `[motion]` serial debug line. With motion on at
+  the idle desk the frame count then stayed frozen and `motionUntil` stayed
+  at 0. A real hand wave **has not been verified on hardware** yet: nobody was
+  at the bench to wave, so please test it and report back. Motion *detection*
+  on/off via `/control?action=motion_toggle` also did not survive a reboot in
+  testing (the toggle was lost); a persistence fix is in the working tree and
+  is **pending a final hardware re-test**, so do not rely on it across a reboot
+  yet — please confirm whether your build keeps the setting.
 - **The Flutter app itself was not run on a phone after the move to NimBLE.**
   The handover was checked with a Bluetooth script that makes the same calls
   the app makes (same service, same writes, same order). The app now also asks
@@ -418,16 +434,62 @@ you can send.
 src/main.cpp        the whole firmware: camera, SD, HTTP, BLE, settings, web pages
 platformio.ini      build settings for the XIAO ESP32-S3
 assets/icon.png     project icon
+assets/badge_obtainium.png  "Add to Obtainium" badge (from the Obtainium project, see NOTICE.md)
 LICENSE             MIT licence for this project
 NOTICE.md           credits and third-party licences
 ```
 
 ---
 
+## Dependencies
+
+**Firmware** (installed by PlatformIO on the first build):
+
+- PlatformIO (`pip install platformio`, or the VS Code extension)
+- `espressif32` platform and the Arduino-ESP32 core (version range comes with the platform)
+- [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) `h2zero/NimBLE-Arduino@^2.3.0` (Apache-2.0), listed in `platformio.ini` `lib_deps`
+
+**Phone app** (installed by `flutter pub get`, versions in `app/pubspec.yaml`):
+
+- Flutter 3.35 or newer with Dart SDK `^3.9.0`, and the Android SDK
+- `flutter_blue_plus` ^1.35.5 — Bluetooth setup
+- `http` ^1.2.2 — camera HTTP calls
+- `permission_handler` ^11.4.0 — Bluetooth and location permissions
+- `shared_preferences` ^2.3.3 — saved camera address and login
+- `url_launcher` ^6.3.1 — links in the About section
+- `cupertino_icons` ^1.0.8 — icons
+
+---
+
+## Release 1.0.0
+
+First public release.
+
+**Firmware:**
+
+- NimBLE Bluetooth stack, with the Wi-Fi handover over service `0xA0A0`
+- Captive-portal name service on the access point, so a phone offers "Sign in to network" instead of dropping the access point
+- Wi-Fi join that remembers every security setting that worked before, plus a "Forget this network" action
+- "Format the card" button on the Clips page (a fresh 64 GB card is exFAT; the camera formats it to FAT32)
+- Frame-save fix (a closed file read as a failure, so every frame overwrote the first file)
+- Clip download (`.tar`) built whole in PSRAM and sent in one call, so it no longer truncates
+- Clips page with working frame and clip links
+- Motion-detection fix: throw away the stale first frame after each switch to the small grey picture, wait 40 ms instead of 10 ms, and count motion only when at least 5% of pixels jump by 32 grey levels or more on two checks in a row, after a short quiet spell first (a "quiet-start" rule: 12 quiet checks must pass before a recording window may open, and the window then stays open while motion continues). On hardware the first version of this fix (2% gate, commit `71d9b5a`) still recorded at an idle, empty desk even at threshold 40; with the raised gate and quiet-start rule the idle desk stayed quiet (frame count frozen, `motionUntil` at 0). A real hand wave has **not been verified on hardware** yet, and the motion on/off toggle's persistence across a reboot is fixed in the working tree but **pending final hardware re-test**.
+
+**Phone app:**
+
+- Live stream, battery/recording/SD state
+- Save a picture, 10 seconds of sound, or a 10-second MP4 video with sound
+- Bluetooth Wi-Fi handover (writes the network name, then the password, then watches the status)
+- About section with Support and project links
+- Install and update tracking through Obtainium (see below)
+
+---
+
 ## Support
 
 If XiaoCam is useful to you, you can buy me a coffee:
-[buymeacoffee.com/einnovoeg](https://buymeacoffee.com/einnovoeg)
+https://buymeacoffee.com/einnovoeg
 
 ## Credits
 
@@ -473,6 +535,15 @@ adb install -r build/app/outputs/flutter-apk/app-debug.apk
 Targets Android 16 (API 36) and newer, built against API 37. The minimum is
 Android 8 (API 26). For iPhone, open `app/` in Xcode from a Mac with Flutter
 installed.
+
+**Install the Android app with Obtainium**
+
+[Obtainium](https://github.com/ImranR98/Obtainium) tracks this repository's
+releases and installs updates for you. Install Obtainium on the phone, then
+tap the "Add to Obtainium" badge at the top of this README: it opens
+Obtainium with this app ready to add. Each release carries an APK asset whose
+name starts with `xiaocam` and ends with `.apk`, and that is the file
+Obtainium picks.
 
 **Where files go**
 

@@ -1,3 +1,27 @@
+// =========================================================================
+// XiaoCam -- firmware for the Seeed Studio XIAO ESP32-S3 Sense
+// =========================================================================
+//
+// What this is: a small network camera in one file. It streams live video
+// (MJPEG), records JPEG frames to a microSD card in rotating clip folders
+// (rec_000 .. rec_009), records on movement when that is switched on,
+// serves a phone-friendly web UI, and advertises a Bluetooth Low Energy
+// (BLE) service so the phone app can hand it Wi-Fi details. It starts its
+// own access point if it cannot join a saved network, so it is always
+// reachable for setup.
+//
+// Hardware: Seeed XIAO ESP32-S3 Sense (camera OV2640/OV3660/OV5640,
+// PSRAM, PDM microphone on GPIO41/42, SPI SD card on CS21/MOSI9/MISO8/SCK7).
+// See README.md for wiring, install steps and the honest list of what
+// does not work yet.
+//
+// Licence: MIT (see LICENSE). This work builds on Valley Tech's
+// Xiao-ESP32-S3-Spy-Cam project -- full credit to Valley Tech as the
+// original author; see NOTICE.md for third-party licences. No network
+// name, password, certificate or private key is baked into this file:
+// everything personal is entered at setup time and kept in NVS.
+// =========================================================================
+
 #include <Arduino.h>
 #include "esp_camera.h"
 #include <WiFi.h>
@@ -205,7 +229,7 @@ static bool g_apMode = false;
 static BLECharacteristic* pMotionChar = nullptr;
 static BLECharacteristic* pClipChar = nullptr;
 static BLECharacteristic* pTriggerChar = nullptr;
-  static BLECharacteristic* pInfoChar = nullptr;
+static BLECharacteristic* pInfoChar = nullptr;
 // Wi-Fi handover for the phone app: the app writes the network name and the
 // password over Bluetooth, then reads the IP from the status characteristic.
 static BLECharacteristic* pNetChar      = nullptr;
@@ -438,9 +462,31 @@ static const uint32_t POST_MOTION_MS     = 10UL * 1000UL;  // keep recording thi
 // jumps that far; a hand in front of the lens does both, for many checks in
 // a row. On the bench the looser rule fired again and again at an idle,
 // empty desk, so the extra conditions are what keep the camera quiet.
+//
+// Measured bench fix: at an idle desk the sensor/exposure noise alone put
+// more than 2% of sampled pixels past the jump delta (on this board at
+// threshold 40 too), so MOTION_CHANGED_PCT was raised from 2 to 5. Raising
+// the user threshold alone did not help because the mean and the noisy
+// changed share rose together; the share gate itself had to move.
+//
+// Hardware test status (honest): with this gate the idle-desk test passed --
+// motion on, nobody moving, for 30 s and more, frames stayed frozen and
+// motionUntil stayed 0. The positive test -- waving a hand in front of the
+// lens and confirming it triggers, fills frames, and stops about
+// POST_MOTION_MS later -- has NOT been verified on hardware yet. Do not
+// treat the trigger path as proven until that test is done.
 static const uint8_t  MOTION_CHANGED_DELTA = 32;  // one pixel must jump by this much (0-255)
-static const uint8_t  MOTION_CHANGED_PCT   = 2;   // ...and at least this percent of pixels must jump
+static const uint8_t  MOTION_CHANGED_PCT   = 5;   // ...and at least this percent of pixels must jump
 static const uint8_t  MOTION_STREAK_NEEDED = 2;   // qualifying checks in a row before motion counts
+// Quiet-start rule: a new motion window may only open after this many
+// consecutive non-motion checks (about 3 seconds at 250 ms per check). This
+// stops the burst of noisy frames right after boot, a pixformat switch, or
+// a light step from opening a recording; only a scene that was quiet first
+// and then changed counts as the start of real motion. Once a window is
+// open it stays open while motion frames keep coming (see g_motionWindowOpen
+// in motionCheckAndUpdate()), so sustained movement keeps recording without
+// having to re-earn the quiet run.
+static const uint8_t  MOTION_QUIET_START_CHECKS = 12;  // quiet checks needed before a new window may open
 
 // Motion capture mode (for detection only)
 static const framesize_t MOTION_FRAMESIZE = FRAMESIZE_QQVGA; // 160x120
@@ -500,6 +546,8 @@ static uint32_t g_frameCounter     = 0;
 static uint32_t g_lastMotionCheckMs = 0;
 static uint32_t g_motionActiveUntil = 0;
 static uint8_t  g_motionStreak      = 0;  // qualifying motion checks in a row (see MOTION_STREAK_NEEDED)
+static uint8_t  g_motionQuietChecks = 0;  // consecutive non-motion checks (quiet-start rule, capped)
+static bool     g_motionWindowOpen  = false;  // true while a triggered motion window is still being fed by motion frames
 
 static char g_currentClipDir[16] = {0}; // "/rec_000"
 
@@ -1274,10 +1322,23 @@ static bool motionCheckAndUpdate(uint32_t nowMs) {
 
       uint32_t samples = (uint32_t)(fb->len / 2);
       uint32_t meanDiff = (samples > 0) ? (sad / samples) : 0;
+      // Changed share, as a whole percent, kept for the debug line below.
+      // It is the same share the gate tests (changed*100 >= samples*PCT);
+      // computing it as a percent here only rounds it for printing.
+      const uint32_t changedPct = (samples > 0) ? (changed * 100u / samples) : 0;
 
       if (meanDiff >= MOTION_THRESHOLD &&
           samples > 0 && (uint64_t)changed * 100 >= (uint64_t)samples * MOTION_CHANGED_PCT) {
         motion = true;
+        // Diagnostics, printed only when the mean gate passes so quiet
+        // frames do not flood the serial log. Shows why a check counted as
+        // motion: how far the picture moved on average, what share of
+        // sampled pixels jumped, and where the streak/quiet-start state
+        // stood when the verdict was made (streak is updated below, so the
+        // value printed here is the count before this frame).
+        Serial.printf("[motion] mean=%u changed=%u/%% streak=%u quiet=%u\n",
+                      (unsigned)meanDiff, (unsigned)changedPct,
+                      (unsigned)g_motionStreak, (unsigned)g_motionQuietChecks);
       }
 
       // The baseline becomes this frame, in full. The old quarter-blend
@@ -1315,12 +1376,41 @@ static bool motionCheckAndUpdate(uint32_t nowMs) {
   // seconds, so it passes easily. Any quiet check resets the streak, and a
   // quiet check also ends a recording through the POST_MOTION_MS window
   // expiring on its own.
+  //
+  // Quiet-start rule on top of the streak: a NEW window may only open when
+  // the scene had been quiet for MOTION_QUIET_START_CHECKS checks before
+  // the motion started. The quiet count is built up only by non-motion
+  // checks (capped, so it cannot overflow) and is spent by the first
+  // qualifying motion frame. While no window is open and the quiet run is
+  // too short, the streak is held at 0, so noisy frames at boot or after a
+  // light step cannot carry a streak into a recording. Once a window has
+  // opened (g_motionWindowOpen), further motion frames keep refreshing
+  // g_motionActiveUntil directly, with no new quiet run needed; the window
+  // closes on the first non-motion frame, after which a fresh quiet run
+  // must be earned again. The POST_MOTION_MS hold in the main loop still
+  // applies on top of g_motionActiveUntil, unchanged.
   if (motion) {
-    if (++g_motionStreak >= MOTION_STREAK_NEEDED) {
-      g_motionActiveUntil = nowMs + POST_MOTION_MS;
+    if (g_motionWindowOpen || g_motionQuietChecks >= MOTION_QUIET_START_CHECKS) {
+      // Window already open, or the quiet-start run was earned: this frame
+      // may count toward the streak and (once the streak is long enough)
+      // open/refresh the window.
+      g_motionQuietChecks = 0;  // spent by the first qualifying frame
+      if (++g_motionStreak >= MOTION_STREAK_NEEDED) {
+        g_motionActiveUntil = nowMs + POST_MOTION_MS;
+        g_motionWindowOpen = true;
+      }
+    } else {
+      // Too soon after boot / a light step: spend the short quiet run and
+      // hold the streak at 0 so this burst cannot become a recording.
+      g_motionQuietChecks = 0;
+      g_motionStreak = 0;
     }
   } else {
     g_motionStreak = 0;
+    g_motionWindowOpen = false;  // first quiet frame closes the window
+    if (g_motionQuietChecks < MOTION_QUIET_START_CHECKS) {
+      g_motionQuietChecks++;  // capped at the quiet-start requirement
+    }
   }
 
   return motion;
@@ -1510,7 +1600,7 @@ static const char PAGE_FOOT[] PROGMEM = R"rawliteral(
   <a href="/tools" title="Scans, PIN check, USB keyboard">Tools</a>
   <a href="/hardware" title="Battery, buttons and I2C">Hardware</a>
   <a href="/wifi" title="Wi-Fi and login">Wi-Fi</a>
-  <a href="https://buymeacoffee.com/einnovoeg" target="_blank" rel="noopener noreferrer" title="Support this project">Buy me a coffee</a>
+  <span title="XiaoCam">XiaoCam</span>
 </nav>
 </div>
 <script>
@@ -2106,24 +2196,30 @@ static bool ensureMic() {
 }
 
 // Fill the 44-byte PCM WAV header for a mono 16-bit stream.
+// Every multi-byte field is little-endian. The (uint8_t) casts are explicit
+// on purpose: AUDIO_SAMPLE_RATE is 16000 (0x3E80), so bytes 24-27 must be
+// 0x80, 0x3E, 0x00, 0x00. Without the casts the compiler warns about the
+// value not fitting in a byte (-Woverflow) even though the result is right.
 static void makeWavHeader(uint8_t *h, uint32_t dataBytes) {
   const uint32_t byteRate = AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * (AUDIO_BITS / 8);
   const uint32_t fileSize = dataBytes + AUDIO_HEADER_SIZE - 8;
   const uint16_t blockAlign = AUDIO_CHANNELS * (AUDIO_BITS / 8);
   memcpy(h, "RIFF", 4);
-  h[4] = fileSize;        h[5] = fileSize >> 8;  h[6] = fileSize >> 16;  h[7] = fileSize >> 24;
+  h[4] = (uint8_t)(fileSize);        h[5] = (uint8_t)(fileSize >> 8);
+  h[6] = (uint8_t)(fileSize >> 16);  h[7] = (uint8_t)(fileSize >> 24);
   memcpy(h + 8, "WAVEfmt ", 8);
   h[16] = 16; h[17] = 0; h[18] = 0; h[19] = 0;                 // Subchunk1Size
   h[20] = 1;  h[21] = 0;                                       // PCM
-  h[22] = AUDIO_CHANNELS; h[23] = 0;
-  h[24] = AUDIO_SAMPLE_RATE; h[25] = AUDIO_SAMPLE_RATE >> 8;
-  h[26] = AUDIO_SAMPLE_RATE >> 16; h[27] = AUDIO_SAMPLE_RATE >> 24;
-  h[28] = byteRate; h[29] = byteRate >> 8; h[30] = byteRate >> 16; h[31] = byteRate >> 24;
-  h[32] = blockAlign; h[33] = blockAlign >> 8;
-  h[34] = AUDIO_BITS; h[35] = 0;
+  h[22] = (uint8_t)AUDIO_CHANNELS; h[23] = 0;
+  h[24] = (uint8_t)(AUDIO_SAMPLE_RATE);       h[25] = (uint8_t)(AUDIO_SAMPLE_RATE >> 8);
+  h[26] = (uint8_t)(AUDIO_SAMPLE_RATE >> 16); h[27] = (uint8_t)(AUDIO_SAMPLE_RATE >> 24);
+  h[28] = (uint8_t)(byteRate);       h[29] = (uint8_t)(byteRate >> 8);
+  h[30] = (uint8_t)(byteRate >> 16); h[31] = (uint8_t)(byteRate >> 24);
+  h[32] = (uint8_t)(blockAlign); h[33] = (uint8_t)(blockAlign >> 8);
+  h[34] = (uint8_t)AUDIO_BITS; h[35] = 0;
   memcpy(h + 36, "data", 4);
-  h[40] = dataBytes; h[41] = dataBytes >> 8;
-  h[42] = dataBytes >> 16; h[43] = dataBytes >> 24;
+  h[40] = (uint8_t)(dataBytes);       h[41] = (uint8_t)(dataBytes >> 8);
+  h[42] = (uint8_t)(dataBytes >> 16); h[43] = (uint8_t)(dataBytes >> 24);
 }
 
 // Read exactly `bytes` from the microphone into `dst`. The read is blocking,
@@ -3509,6 +3605,23 @@ static esp_err_t control_handler(httpd_req_t *req) {
         }
       } else if (strcmp(action, "motion_toggle") == 0) {
         g_motionEnabled = !g_motionEnabled;
+        // Persist the new value, like the settings page does. Without this the
+        // toggle only lived in RAM: loadAppSettingsFromNVS() on the next boot
+        // restored the old stored value (default true, or false if the
+        // settings page had last saved motion off), so a motion toggle via
+        // /control appeared to work and then silently reverted on reboot.
+        // saveAppSettingsToNVS() rewrites the whole settings block from the
+        // current in-memory values (namespace "xicamcfg", key "motionEnabled"
+        // -- the same key loadAppSettingsFromNVS reads). That is safe here:
+        // every other value it writes (resolution, quality, threshold index,
+        // frame interval, BLE, snapshot, clip length, sensor blob) is taken
+        // from the live globals, so nothing is reset. In particular the
+        // runtime-only "motion_threshold" action sets MOTION_THRESHOLD but
+        // not g_motionThreshIndex, so the stored threshold index is written
+        // back unchanged. Note "toggle" (recording on/off) above is
+        // deliberately NOT saved: g_recordingEnabled has no NVS key and is a
+        // session-only state that always starts enabled after boot.
+        saveAppSettingsToNVS();
         Serial.printf("Motion toggled: %s\n", g_motionEnabled ? "ON" : "OFF");
       } else if (strcmp(action, "newclip") == 0) {
         // Same action the BLE capture trigger performs.
@@ -3956,6 +4069,23 @@ static esp_err_t setauth_handler(httpd_req_t *req) {
 
   if (user[0] == 0) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty user");
+    return ESP_FAIL;
+  }
+
+  // The login is read back into 64-byte buffers (loadAuthFromNVS), so a name
+  // or password of 64 characters or more would be cut short on every later
+  // login and lock the owner out. Refuse it here instead: nothing is saved,
+  // and the message says the limit. (A value already stored long by an older
+  // build still truncates on read; that older lock-out can only be cleared
+  // by erasing NVS, which this handler does not do.)
+  if (strlen(user) > 63) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                        "Login name is too long (63 characters maximum)");
+    return ESP_FAIL;
+  }
+  if (strlen(pass) > 63) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                        "Login password is too long (63 characters maximum)");
     return ESP_FAIL;
   }
 
@@ -5061,8 +5191,8 @@ void setup() {
   );
   pNetChar->setValue("{\"mode\":\"ap\",\"ip\":\"192.168.4.1\",\"connected\":false}");
 
-    pService->start();
-
+  // No pService->start() here: NimBLE starts its services when the server
+  // starts, and calling start() only raised a deprecation warning.
     BLEAdvertising* adv = BLEDevice::getAdvertising();
     adv->enableScanResponse(true);
     // The service UUID must be in the advertising packet. Without it a phone

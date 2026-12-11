@@ -42,3 +42,9 @@ components above, as their licences require.
 - The web pages use system fonts only. No font files are shipped.
 - `assets/icon.png` was generated for this project and is released under the
   same MIT licence as the code.
+- `assets/badge_obtainium.png` (the "Add to Obtainium" badge linked at the
+  top of the README) comes from the **Obtainium** project by ImranR98
+  (<https://github.com/ImranR98/Obtainium>). It is that project's official
+  badging asset, hosted here as their wiki asks projects to do. Credit and
+  thanks to ImranR98 and the Obtainium contributors; the badge is theirs,
+  not part of the MIT licence above.

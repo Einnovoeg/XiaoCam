@@ -6,8 +6,9 @@ import 'package:permission_handler/permission_handler.dart';
 
 /// What the camera published on the network characteristic (0xA0A6).
 ///
-/// The firmware builds this object in one place (see `pNetChar` in the
-/// firmware's main.cpp). Both sides must keep these four names the same.
+/// The firmware builds this JSON in one place. Both sides must keep these four
+/// names the same. (The firmware constant itself is `kNetStateApJson` and the
+/// property pointer `pNetChar` in src/main.cpp.)
 class NetState {
   /// True when the camera has joined a network and [ip] is usable.
   final bool connected;

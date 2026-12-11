@@ -7,6 +7,7 @@
 .DS_Store
 .vscode/
 .idea/
+*.iml
 *.swp
 *~
 
@@ -18,29 +19,33 @@ sessions*.md
 .workbuddy-ai/
 .unslop-anything/
 
-# Reference copy of the upstream project (not part of this repository)
+# Reference copies kept locally, not part of this repository
 Xiao-ESP32-S3-Spy-Cam/
+CameraWebServer/
+xiao-camera-mic-demo/
 
 # Android app build output and machine-specific settings
-android/.gradle/
-android/build/
-android/app/build/
-android/local.properties
-android/.idea/
-android/captures/
+app/build/
+app/android/.gradle/
+app/android/.kotlin/
+app/android/build/
+app/android/app/build/
+app/android/local.properties
+app/android/.idea/
+app/android/captures/
 *.apk
 *.aab
 *.keystore
 *.jks
 
-# Build artifacts
-*.bin
+# Firmware build artifacts (the .pio folder above already holds these;
+# these patterns catch strays copied out by hand)
 *.elf
 *.map
 firmware*.bak
 
-# Reference sketches kept locally, not part of this project
-CameraWebServer/
-xiao-camera-mic-demo/
-android/.kotlin/
-android/.gradle/
+# Signing keys (never publish)
+key.properties
+xiaocam-release.jks
+*.jks
+*.keystore

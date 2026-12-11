@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
 import 'ble.dart';
@@ -16,6 +17,19 @@ const Color ink = Color(0xFFE6EDF3);
 const Color dim = Color(0xFF9AA7B4);
 const Color panel = Color(0xFF111823);
 const Color danger = Color(0xFFE5534B);
+
+/// The app version shown in About.
+///
+/// There is no package-info dependency, so this string is written by hand.
+/// Keep it in step with `version:` in pubspec.yaml (currently 1.0.0+1, so
+/// the user-facing number is 1.0.0).
+const String kAppVersion = '1.0.0';
+
+/// Where the coffee jar lives. Opened in the phone browser from About.
+const String kBuyMeACoffeeUrl = 'https://buymeacoffee.com/einnovoeg';
+
+/// The author's profile page. Opened in the phone browser from About.
+const String kGitHubProfileUrl = 'https://github.com/Einnovoeg';
 
 void main() {
   runApp(const XiaoCamApp());
@@ -278,6 +292,19 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
               const Text(
                 'Camera app for the XIAO ESP32-S3 Sense',
                 style: TextStyle(color: dim, fontSize: 12),
+              ),
+              // About lives in the header row, right after the title lines.
+              Align(
+                alignment: Alignment.centerRight,
+                child: Tooltip(
+                  message: 'About XiaoCam, licences and support',
+                  child: IconButton(
+                    // The bare info glyph, in the app amber so it matches the
+                    // title. IconButton already shows the tooltip above.
+                    icon: const Icon(Icons.info_outline, color: amber),
+                    onPressed: () => _showAbout(context),
+                  ),
+                ),
               ),
               const SizedBox(height: 10),
               TabBar(
@@ -734,5 +761,137 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
     } catch (e) {
       setState(() => _bleStatus = 'Send failed: $e');
     }
+  }
+
+  /// Opens the About dialog from the info button in the header.
+  ///
+  /// The dialog is a plain AlertDialog so it needs no navigation setup: it
+  /// carries the app name, the short purpose line, the version, and the three
+  /// actions. Each action is wrapped in its own Tooltip, like every other
+  /// control in the app, so a long press (or a hover) always says what the
+  /// button does before it is tapped.
+  Future<void> _showAbout(BuildContext context) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        // Same dark panel as the rest of the app, not the stock grey.
+        backgroundColor: panel,
+        // The dialog title uses the app amber; the body text keeps the two
+        // dim/ink roles the theme already defines.
+        title: const Text('XiaoCam', style: TextStyle(color: amber)),
+        content: const Text(
+          // One plain sentence about what the app is for. No network names,
+          // no addresses: those belong to the user's own setup, not here.
+          'Camera app for the Seeed XIAO ESP32-S3 Sense. '
+          'It shows the live picture, saves pictures and sound to this phone, '
+          'and sends Wi-Fi details to a new camera over Bluetooth.',
+          style: TextStyle(color: dim, fontSize: 13),
+        ),
+        actions: [
+          // Version is a label, not a button, but it still gets a tooltip so
+          // the rule "every control explains itself" holds everywhere.
+          Tooltip(
+            message: 'Version of this app',
+            child: const Padding(
+              padding: EdgeInsets.only(right: 8),
+              child: Text(
+                'Version $kAppVersion',
+                style: TextStyle(color: dim, fontSize: 12),
+              ),
+            ),
+          ),
+          // Coffee jar. Opens in the browser; failures are reported inside
+          // the dialog (see _openExternalLink) rather than vanishing.
+          Tooltip(
+            message: 'Open the Buy Me a Coffee page in your browser',
+            child: TextButton.icon(
+              onPressed: () => _openExternalLink(dialogContext, kBuyMeACoffeeUrl),
+              icon: const Icon(Icons.coffee, size: 18, color: amber),
+              label: const Text('Buy me a coffee', style: TextStyle(color: amber)),
+            ),
+          ),
+          // Author profile. Same treatment as the coffee link above.
+          Tooltip(
+            message: 'Open the author profile in your browser',
+            child: TextButton.icon(
+              onPressed: () => _openExternalLink(dialogContext, kGitHubProfileUrl),
+              icon: const Icon(Icons.code, size: 18, color: amber),
+              label: const Text('GitHub profile', style: TextStyle(color: amber)),
+            ),
+          ),
+          // Flutter's built-in licence page: it lists every package and its
+          // licence text, so nothing extra has to be kept up to date by hand.
+          Tooltip(
+            message: 'Show the licences of the software in this app',
+            child: TextButton.icon(
+              onPressed: () {
+                Navigator.of(dialogContext).pop();
+                showLicensePage(
+                  context: context,
+                  applicationName: 'XiaoCam',
+                  applicationVersion: kAppVersion,
+                  applicationLegalese:
+                      'Camera app for the Seeed XIAO ESP32-S3 Sense.',
+                );
+              },
+              icon: const Icon(Icons.article_outlined, size: 18, color: amber),
+              label: const Text('Licences', style: TextStyle(color: amber)),
+            ),
+          ),
+          // Plain close. The dialog also closes on a tap outside, but an
+          // explicit button is clearer for new users.
+          Tooltip(
+            message: 'Close this About box',
+            child: TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Close', style: TextStyle(color: dim)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Opens [urlText] in the phone's browser, for the About links.
+  ///
+  /// Uses the external application mode so the link leaves the app instead of
+  /// loading inside it (the app has no web view). Two failure paths are
+  /// handled: launchUrl can throw (no browser, bad URL), and it can simply
+  /// return false. Either way the user gets a message in the dialog instead
+  /// of a silent nothing.
+  Future<void> _openExternalLink(BuildContext context, String urlText) async {
+    // Capture the messenger before the await: after it, the dialog context
+    // may be gone, and using it would be both a lint error and a crash risk.
+    final messenger = ScaffoldMessenger.of(context);
+    final uri = Uri.tryParse(urlText);
+    if (uri == null) {
+      _showLinkError(messenger, 'That link looks wrong.');
+      return;
+    }
+    try {
+      final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!opened) {
+        _showLinkError(messenger, 'No browser answered. Check the link and try again.');
+      }
+    } catch (_) {
+      // launchUrl throws PlatformException when no app can handle the link.
+      _showLinkError(messenger, 'No browser answered. Check the link and try again.');
+    }
+  }
+
+  /// Shows a short error inside the About dialog.
+  ///
+  /// A SnackBar is used so the dialog stays open and the message appears over
+  /// it; the app's own status line is at the bottom of the home page, behind
+  /// the dialog, so it would not be seen. The messenger is passed in already
+  /// captured, so this helper never touches a stale context itself.
+  void _showLinkError(ScaffoldMessengerState messenger, String message) {
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: panel,
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 }
