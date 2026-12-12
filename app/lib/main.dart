@@ -831,25 +831,23 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
               ),
             ),
           ),
-          // Check row: the name and the password as they will be sent, so
-          // the user reads both once before the send button is tappable.
-          // The password here is always plain text on purpose.
+          // Check row: the Wi-Fi name as it will be sent, so the user can
+          // read the name once before the send button is tappable. The
+          // password is never printed here in plain text; use the eye
+          // button above to check it, and only while you choose to show it.
           ValueListenableBuilder<TextEditingValue>(
             valueListenable: _wifiSsid,
-            builder: (context, ssid, _) => ValueListenableBuilder<TextEditingValue>(
-              valueListenable: _wifiPass,
-              builder: (context, pass, _) {
-                final name = ssid.text.trim();
-                if (name.isEmpty) return const SizedBox.shrink();
-                return Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(
-                    'Will send: $name${pass.text.isEmpty ? '' : ' / ${pass.text}'}',
-                    style: const TextStyle(color: dim, fontSize: 12),
-                  ),
-                );
-              },
-            ),
+            builder: (context, ssid, _) {
+              final name = ssid.text.trim();
+              if (name.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  'Will send: $name',
+                  style: const TextStyle(color: dim, fontSize: 12),
+                ),
+              );
+            },
           ),
           const SizedBox(height: 10),
           Tooltip(
