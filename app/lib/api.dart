@@ -59,10 +59,14 @@ class CameraApi {
     return Uri.parse(query == null ? '$base$path' : '$base$path?$query');
   }
 
-  Future<CameraStatus> status() async {
+  /// Reads /status. A short [timeout] is used when the app probes several
+  /// candidate addresses in a row, so one dead address cannot stall the rest.
+  Future<CameraStatus> status({
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
     final r = await http
         .get(_uri('/status'), headers: _headers)
-        .timeout(const Duration(seconds: 8));
+        .timeout(timeout);
     if (r.statusCode != 200) {
       throw Exception('HTTP ${r.statusCode}');
     }

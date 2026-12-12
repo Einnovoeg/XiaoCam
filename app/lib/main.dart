@@ -84,6 +84,13 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
 
   CameraStatus? _status;
   String? _statusError;
+  // Show/hide toggles for the two password fields. Each field can be read
+  // back as plain text so the user can check a typo before sending.
+  bool _showLoginPass = false;
+  bool _showWifiPass = false;
+  // True while _probeCandidates is trying the fallback addresses. Guards
+  // against a second probe starting on the next polling tick.
+  bool _probing = false;
   ui.Image? _frame;
   bool _streaming = false;
   bool _busy = false;
@@ -155,6 +162,90 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
 
   CameraApi get _api => CameraApi(_host.text, _user.text, _pass.text);
 
+  /// The one plain sentence shown when no address answers. The raw
+  /// exception (port, errno, full URL) stays in the debug log only.
+  static const String _plainNoAnswer =
+      'The camera did not answer. Join the XiaoCam Wi-Fi '
+      '(192.168.4.1), or tap Find camera again.';
+
+  /// Candidate camera addresses, best first: the saved one, then the
+  /// camera's own access-point address, then its name on a home network.
+  /// Duplicates (after stripping scheme and trailing slash) are dropped, so
+  /// a saved 192.168.4.1 is not tried twice.
+  List<String> _candidateHosts() {
+    String canon(String s) {
+      var v = s.trim().toLowerCase();
+      if (v.startsWith('http://')) v = v.substring(7);
+      if (v.startsWith('https://')) v = v.substring(8);
+      if (v.endsWith('/')) v = v.substring(0, v.length - 1);
+      return v;
+    }
+
+    final seen = <String>{};
+    final out = <String>[];
+    for (final h in [_host.text.trim(), '192.168.4.1', 'xiaocam.local']) {
+      if (h.isEmpty) continue;
+      if (seen.add(canon(h))) out.add(h);
+    }
+    return out;
+  }
+
+  /// Tries each candidate address once, with a short wait per address.
+  /// The first that answers /status wins: it becomes the saved address and
+  /// its status is returned. Returns null when nothing answers; callers
+  /// then drop the saved address (see _dropSavedHost) so the next try
+  /// starts clean instead of retrying a dead address forever.
+  Future<CameraStatus?> _probeCandidates() async {
+    if (_probing) return null;
+    _probing = true;
+    try {
+      for (final host in _candidateHosts()) {
+        try {
+          final api = CameraApi(host, _user.text, _pass.text);
+          final s = await api.status(timeout: const Duration(seconds: 3));
+          debugPrint('[xiaocam] probe answered at $host');
+          if (mounted && canonHost(_host.text) != canonHost(host)) {
+            setState(() => _host.text = host);
+          }
+          await _saveSettings();
+          return s;
+        } catch (e) {
+          // Debug log only. The user sees the plain sentence, not this.
+          debugPrint('[xiaocam] probe failed for $host: $e');
+        }
+      }
+      return null;
+    } finally {
+      _probing = false;
+    }
+  }
+
+  /// Same-host test used by _probeCandidates to avoid a needless rebuild.
+  static String canonHost(String s) {
+    var v = s.trim().toLowerCase();
+    if (v.startsWith('http://')) v = v.substring(7);
+    if (v.startsWith('https://')) v = v.substring(8);
+    if (v.endsWith('/')) v = v.substring(0, v.length - 1);
+    return v;
+  }
+
+  /// Forgets the saved camera address and falls back to the access-point
+  /// address in the field. Called when a Bluetooth join fails and when no
+  /// candidate answers, so a stale address (for example an old home-network
+  /// address the camera no longer has) is never retried for ever.
+  Future<void> _dropSavedHost() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('host');
+    if (mounted) setState(() => _host.text = '192.168.4.1');
+  }
+
+  /// Goes to the Setup tab and starts a fresh Bluetooth search. Used by the
+  /// Find camera again buttons shown with a connection error.
+  void _findCameraAgain() {
+    _tabs.animateTo(1);
+    _scan();
+  }
+
   void _say(String text, {bool isError = false}) {
     if (!mounted) return;
     setState(() {
@@ -168,27 +259,39 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
     _statusTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
       if (_host.text.trim().isEmpty) return;
       try {
-        final s = await _api.status();
+        // Fast path: the saved/current address. This keeps the sideline
+        // call every 3 seconds cheap when the camera is already found.
+        final s = await _api.status(timeout: const Duration(seconds: 3));
         debugPrint('[xiaocam] status ok battery=${s.battery} recording=${s.recording}');
         if (mounted) {
           setState(() {
             _status = s;
             _statusError = null;
+            if (_message == _plainNoAnswer) _message = null;
           });
         }
       } catch (e) {
         debugPrint('[xiaocam] status failed for ${_host.text.trim()}: $e');
-        // Keep the last good reading, but say why when the camera cannot be
-        // reached at all: a silent "--" on the battery tile hides real faults
-        // such as a VPN that also captures 192.168.x.x.
+        // The saved address may be stale (the camera moved), so probe the
+        // fallbacks once. If nothing answers, show the plain sentence and
+        // forget the saved address. Raw errors stay in the debug log.
+        final s = await _probeCandidates();
+        if (s != null) {
+          if (mounted) {
+            setState(() {
+              _status = s;
+              _statusError = null;
+              if (_message == _plainNoAnswer) _message = null;
+            });
+          }
+          return;
+        }
+        await _dropSavedHost();
         if (mounted) {
-          final text = 'No answer from ${_host.text.trim()}: $e';
           setState(() {
-            _statusError = text;
-            if (_message == null) {
-              _message = text;
-              _messageIsError = true;
-            }
+            _statusError = _plainNoAnswer;
+            _message ??= _plainNoAnswer;
+            _messageIsError = true;
           });
         }
       }
@@ -273,10 +376,29 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
     try {
       await work();
     } catch (e) {
-      _say('$e', isError: true);
+      // Debug log only. The user gets a short plain sentence, never the raw
+      // library text (ports, errno numbers, full URLs).
+      debugPrint('[xiaocam] action failed: $e');
+      _say(_messageFor(e), isError: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Turns a library exception into one short plain sentence. Network and
+  /// timeout failures (the camera simply did not answer) get the shared
+  /// no-answer sentence; anything else is shown as-is but without the URL
+  /// and port noise that dart:io bakes into SocketException text.
+  static String _messageFor(Object e) {
+    final t = e.toString().toLowerCase();
+    if (t.contains('socketexception') ||
+        t.contains('timeout') ||
+        t.contains('connection') ||
+        t.contains('failed host lookup') ||
+        t.contains('no route to host')) {
+      return _plainNoAnswer;
+    }
+    return '$e';
   }
 
   @override
@@ -326,12 +448,27 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
               if (_message != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
-                  child: Text(
-                    _message!,
-                    style: TextStyle(
-                      color: _messageIsError ? danger : amber,
-                      fontSize: 13,
-                    ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _message!,
+                          style: TextStyle(
+                            color: _messageIsError ? danger : amber,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                      if (_messageIsError)
+                        Tooltip(
+                          message: 'Search for the camera over Bluetooth again',
+                          child: TextButton(
+                            onPressed: _findCameraAgain,
+                            child: const Text('Find camera again'),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
             ],
@@ -376,6 +513,20 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
               style: const TextStyle(color: danger, fontSize: 12),
             ),
           ),
+        if (_statusError != null) ...[
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Tooltip(
+              message: 'Search for the camera over Bluetooth again',
+              child: OutlinedButton.icon(
+                onPressed: _findCameraAgain,
+                icon: const Icon(Icons.bluetooth_searching, size: 18),
+                label: const Text('Find camera again'),
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 14),
         Tooltip(
           message: 'Start or stop the live video',
@@ -515,10 +666,24 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
               Expanded(
                 child: TextField(
                   controller: _pass,
-                  obscureText: true,
-                  decoration: const InputDecoration(
+                  obscureText: !_showLoginPass,
+                  decoration: InputDecoration(
                     labelText: 'Password',
-                    border: OutlineInputBorder(),
+                    border: const OutlineInputBorder(),
+                    // Eye button: reads the password back as plain text so a
+                    // typo can be caught before Save and test is tapped.
+                    suffixIcon: Tooltip(
+                      message: _showLoginPass ? 'Hide password' : 'Show password',
+                      child: IconButton(
+                        tooltip: _showLoginPass ? 'Hide password' : 'Show password',
+                        icon: Icon(
+                          _showLoginPass ? Icons.visibility_off : Icons.visibility,
+                          size: 18,
+                        ),
+                        onPressed: () =>
+                            setState(() => _showLoginPass = !_showLoginPass),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -531,13 +696,39 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
               onPressed: () => _run(() async {
                 await _saveSettings();
                 _startStatusPolling();
-                final s = await _api.status();
-                setState(() => _status = s);
-                _say('Camera answered at ${_host.text.trim()}.');
+                // Probe all candidates, not just the typed address, so a
+                // stale saved address cannot block the camera's own
+                // access-point address from being found.
+                final s = await _probeCandidates();
+                if (s == null) {
+                  await _dropSavedHost();
+                  _say(_plainNoAnswer, isError: true);
+                  setState(() => _statusError = _plainNoAnswer);
+                  return;
+                }
+                setState(() {
+                  _status = s;
+                  _statusError = null;
+                });
+                _say('Camera answered.');
               }),
               child: const Text('Save and test'),
             ),
           ),
+          if (_statusError != null) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Tooltip(
+                message: 'Search for the camera over Bluetooth again',
+                child: OutlinedButton.icon(
+                  onPressed: _findCameraAgain,
+                  icon: const Icon(Icons.bluetooth_searching, size: 18),
+                  label: const Text('Find camera again'),
+                ),
+              ),
+            ),
+          ],
         ]),
         const SizedBox(height: 12),
         _section('Connect a new camera over Bluetooth', [
@@ -619,10 +810,45 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
           const SizedBox(height: 8),
           TextField(
             controller: _wifiPass,
-            obscureText: true,
-            decoration: const InputDecoration(
+            obscureText: !_showWifiPass,
+            decoration: InputDecoration(
               labelText: 'Wi-Fi password',
-              border: OutlineInputBorder(),
+              border: const OutlineInputBorder(),
+              // Eye button: reads the Wi-Fi password back as plain text so
+              // the user can confirm it is correct before sending it to the
+              // camera. This was the reported gap: no way to unmask it.
+              suffixIcon: Tooltip(
+                message: _showWifiPass ? 'Hide password' : 'Show password',
+                child: IconButton(
+                  tooltip: _showWifiPass ? 'Hide password' : 'Show password',
+                  icon: Icon(
+                    _showWifiPass ? Icons.visibility_off : Icons.visibility,
+                    size: 18,
+                  ),
+                  onPressed: () =>
+                      setState(() => _showWifiPass = !_showWifiPass),
+                ),
+              ),
+            ),
+          ),
+          // Check row: the name and the password as they will be sent, so
+          // the user reads both once before the send button is tappable.
+          // The password here is always plain text on purpose.
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _wifiSsid,
+            builder: (context, ssid, _) => ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _wifiPass,
+              builder: (context, pass, _) {
+                final name = ssid.text.trim();
+                if (name.isEmpty) return const SizedBox.shrink();
+                return Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    'Will send: $name${pass.text.isEmpty ? '' : ' / ${pass.text}'}',
+                    style: const TextStyle(color: dim, fontSize: 12),
+                  ),
+                );
+              },
             ),
           ),
           const SizedBox(height: 10),
@@ -708,13 +934,18 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
           _saveSettings();
           _startStatusPolling();
         } else if (state.error.isNotEmpty) {
+          // Join failed. Forget the saved address so the app stops retrying
+          // a stale home-network address; the camera stays reachable at its
+          // own access point (the first fallback in _candidateHosts).
+          _dropSavedHost();
           setState(() => _bleStatus = 'The camera says: ${state.error}');
         } else if (state.joining) {
           setState(() => _bleStatus = 'Camera is joining your Wi-Fi…');
         }
       });
     } catch (e) {
-      setState(() => _bleStatus = 'Could not connect: $e');
+      debugPrint('[xiaocam] bluetooth connect failed: $e');
+      setState(() => _bleStatus = 'Could not connect to the camera. Try Find cameras again.');
     }
   }
 
@@ -759,7 +990,8 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
       setState(() => _bleStatus = 'Sent. The camera is joining…');
       await _useWifi();
     } catch (e) {
-      setState(() => _bleStatus = 'Send failed: $e');
+      debugPrint('[xiaocam] send wifi failed: $e');
+      setState(() => _bleStatus = 'Send failed. Check the Wi-Fi name and password, then try again.');
     }
   }
 
