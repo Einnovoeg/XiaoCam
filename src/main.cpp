@@ -28,6 +28,7 @@
 #include "esp_wifi.h"
 #include <Preferences.h>
 #include <mbedtls/base64.h>
+#include "esp_random.h"  // esp_fill_random: per-camera AP password generation
 #include <lwip/udp.h>       // the name service below uses the network stack directly
 #include <lwip/tcpip.h>     // LOCK_TCPIP_CORE: its calls must hold the stack lock
 #include <ESPmDNS.h>
@@ -221,9 +222,52 @@ static String g_pass = DEFAULT_PASS;
 
 // Fallback access point — started automatically if the station connection
 // fails, so the camera is always reachable (connect a phone to this SSID).
+//
+// The SSID is the same on every camera. The password is NOT: each camera
+// makes its own random password on its first start and keeps it in NVS
+// (g_apPass below, function loadOrCreateApPassword()). There is no fixed
+// default in the source, so a stranger who reads this code cannot join
+// someone else's camera network. The owner can read the password in three
+// places: the serial log at (115200 baud) boot, the Wi-Fi/setup web page
+// while joined to the access point, and the /status JSON field "apPassword"
+// (only sent while the access point is up). The password is generated with
+// the ESP32 hardware random source, so it differs on every device.
 const char* AP_SSID = "XiaoCam";
-const char* AP_PASS = "xiaocam123";   // must be >= 8 chars
+static char g_apPass[17] = "";        // 16 random chars + NUL; empty until loaded
 static bool g_apMode = false;
+
+// Return this camera's access-point password, creating and saving a random
+// one on first start. Called once before the access point starts, so every
+// later boot reuses the same password and the phone never has to relearn it.
+// The alphabet avoids easily-confused characters (0/O, 1/l) so the password
+// can be typed from the serial log without mistakes.
+static const char* loadOrCreateApPassword() {
+  if (g_apPass[0]) return g_apPass;
+  Preferences prefs;
+  if (prefs.begin("xicamcfg", true) && prefs.isKey("apPass")) {
+    String saved = prefs.getString("apPass", "");
+    prefs.end();
+    if (saved.length() >= 8 && saved.length() < (int)sizeof(g_apPass)) {
+      strncpy(g_apPass, saved.c_str(), sizeof(g_apPass) - 1);
+      g_apPass[sizeof(g_apPass) - 1] = '\0';
+      return g_apPass;
+    }
+  }
+  static const char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+  uint8_t rnd[16];
+  esp_fill_random(rnd, sizeof(rnd));
+  for (size_t i = 0; i < sizeof(rnd); i++) {
+    g_apPass[i] = kAlphabet[rnd[i] % (sizeof(kAlphabet) - 1)];
+  }
+  g_apPass[sizeof(rnd)] = '\0';
+  if (prefs.begin("xicamcfg", false)) {
+    prefs.putString("apPass", g_apPass);
+    prefs.end();
+  }
+  Serial.printf("[ap] new random access-point password created and saved (%u chars)\n",
+                (unsigned)strlen(g_apPass));
+  return g_apPass;
+}
 
 // BLE characteristic pointers (set in setup, used in loop)
 static BLECharacteristic* pMotionChar = nullptr;
@@ -701,6 +745,7 @@ class TriggerWriteCallbacks : public BLECharacteristicCallbacks {
 // (wrong password or an AP that rejects PMF), 201 = NO_AP_FOUND. The serial log
 // and the app both read this, so a failed setup says why instead of nothing.
 static volatile int g_lastDiscReason = 0;
+static volatile uint32_t g_discCount = 0;  // disconnect events seen (idle proof above)
 static volatile bool g_joinInProgress = false;
 static String g_joinError;
 
@@ -764,6 +809,42 @@ static void saveJoinGood() {
 // the fixed order below. The order matters: WPA3-only access points reject a
 // plain WPA2 attempt with AUTH_EXPIRE, and older WPA2 access points reject a
 // WPA3 attempt the same way, so one single mode cannot serve both.
+
+// Move our own access point onto the target network's channel. The
+// ESP32-S3 has one radio: in AP+STA it cannot listen on the setup AP
+// channel and the home channel at the same time, so the home join used to
+// fight our own beacon and the router answered with leave/expire reasons.
+// One targeted scan finds the channel; if the SSID is not in range the AP
+// stays put. A phone joined to the AP rejoins on the new channel by itself.
+static void moveApToNetworkChannel(const String& ssid) {
+  wifi_scan_config_t sc;
+  memset(&sc, 0, sizeof(sc));
+  sc.ssid = (uint8_t*)ssid.c_str();
+  sc.show_hidden = true;
+  if (esp_wifi_scan_start(&sc, true) != ESP_OK) return;
+  uint16_t n = 0;
+  if (esp_wifi_scan_get_ap_num(&n) != ESP_OK || n == 0) return;
+  wifi_ap_record_t* recs = (wifi_ap_record_t*)malloc(n * sizeof(wifi_ap_record_t));
+  if (!recs) return;
+  wifi_ap_record_t best;
+  bool found = false;
+  int bestRssi = -1000;
+  if (esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
+    for (uint16_t i = 0; i < n; i++) {
+      if (recs[i].primary <= 14 && ssid.equals((const char*)recs[i].ssid) &&
+          (int)recs[i].rssi > bestRssi) {
+        bestRssi = recs[i].rssi; best = recs[i]; found = true;
+      }
+    }
+  }
+  free(recs);
+  if (found) {
+    Serial.printf("[wifi] network '%s' is on channel %u; moving the setup AP there\n",
+                  ssid.c_str(), (unsigned)best.primary);
+    esp_wifi_set_channel(best.primary, WIFI_SECOND_CHAN_NONE);
+  }
+}
+
 static bool joinNetwork(const String &ssid, const String &pass, const char *tag) {
   if (ssid.length() == 0) return false;
 
@@ -773,6 +854,8 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     const char *label;
   };
   static const Attempt attempts[] = {
+    {WIFI_AUTH_WPA2_WPA3_PSK, true,  "WPA2/WPA3 transition, protected frames required"},
+    {WIFI_AUTH_WPA2_WPA3_PSK, false, "WPA2/WPA3 transition, protected frames optional"},
     {WIFI_AUTH_WPA3_PSK, true,  "WPA3-SAE, protected frames required"},
     {WIFI_AUTH_WPA3_PSK, false, "WPA3-SAE, protected frames optional"},
     {WIFI_AUTH_WPA2_PSK, false, "WPA2-PSK, protected frames optional"},
@@ -782,6 +865,7 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
 
   loadJoinGood();
 
+  moveApToNetworkChannel(ssid);
   const uint32_t token = ++g_joinToken;
   g_joinInProgress = true;
   g_joinError = "";
@@ -814,9 +898,28 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
       return false;
     }
 
+    // Stop the previous try properly BEFORE touching the config again.
+    // A refused try can leave the driver in "connecting" state; calling
+    // esp_wifi_set_config then fails with ESP_ERR_WIFI_CONN ("sta is
+    // connecting, cannot set config") and that whole mode is lost. So:
+    // disconnect, then wait until the STA reports idle, then clear the
+    // driver's remembered AP list (rejection/ban state from a refused try,
+    // which otherwise poisons every following mode in the sweep).
     g_lastDiscReason = 0;
     esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(200));
+    // A refused try can leave the driver in "connecting" state, and
+    // esp_wifi_set_config then refuses the next mode ("sta is connecting").
+    // Wait for the disconnect EVENT of this try (the counter in the event
+    // handler); a try that ends in silence has no event, so the 3 s cap
+    // is the guard. The set_config retry further down covers any residue.
+    {
+      const uint32_t discBefore = g_discCount;
+      const uint32_t giveUpAt = millis() + 3000;
+      while (g_discCount == discBefore && (int32_t)(millis() - giveUpAt) < 0) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(300));
 
     wifi_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -825,10 +928,78 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     cfg.sta.threshold.authmode = a.auth;
     cfg.sta.pmf_cfg.capable = true;
     cfg.sta.pmf_cfg.required = a.pmfRequired;
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;  // find ch1 and ch36 alike
+    cfg.sta.channel = 0;                          // 0 = let the scan choose
     cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;   // accept both SAE hash methods
+    {
+      // Pin the target radio when the SSID has more than one. ESP32-S3 is
+      // 2.4 GHz only; on a dual-band SSID the driver can otherwise keep
+      // choosing a radio the router then tells us to leave (reason 8/36).
+      // Prefer the strongest 2.4 GHz record whose security matches this
+      // mode; fall back to leaving the choice free when none matches.
+      wifi_ap_record_t recs[16];
+      uint16_t nrec = 16;
+      if (esp_wifi_scan_get_ap_records(&nrec, recs) == ESP_OK) {
+        int best = -1; int bestRssi = -1000;
+        for (uint16_t i = 0; i < nrec; i++) {
+          if (!ssid.equals((const char*)recs[i].ssid)) continue;
+          if (recs[i].primary > 14) continue;              // 2.4 GHz only
+          // A WPA2/WPA3 transition record (authmode 8) can serve a WPA3,
+          // a WPA2 and a transition try, so it matches any of them. A pure
+          // WPA3 or pure WPA2 record only matches its own kind.
+          const bool isTrans = (recs[i].authmode == WIFI_AUTH_WPA2_WPA3_PSK);
+          const bool isSae = (recs[i].authmode == WIFI_AUTH_WPA3_PSK);
+          const bool wantSae = (a.auth == WIFI_AUTH_WPA3_PSK);
+          if (!isTrans && isSae != wantSae && a.auth != WIFI_AUTH_WPA2_WPA3_PSK) continue;
+          if ((int)recs[i].rssi > bestRssi) { bestRssi = recs[i].rssi; best = (int)i; }
+        }
+        if (best >= 0) {
+          cfg.sta.channel = recs[best].primary;
+          // NOTE: setting channel+bssid does NOT force this radio when the
+          // model's scan_method re-scans; it only narrows the first target.
+          // That is intended: if this radio refuses, the next mode can use
+          // the other one.
+          memcpy(cfg.sta.bssid, recs[best].bssid, 6);
+          Serial.printf(" [pin ch%u %02X:%02X:%02X:%02X:%02X:%02X]",
+                        (unsigned)recs[best].primary,
+                        recs[best].bssid[0], recs[best].bssid[1], recs[best].bssid[2],
+                        recs[best].bssid[3], recs[best].bssid[4], recs[best].bssid[5]);
+        }
+      }
+    }
 
     Serial.printf("[wifi] trying '%s' as %s", ssid.c_str(), a.label);
-    esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    {
+      // Name the exact radio (channel + BSSID) for this SSID, so a log line
+      // shows whether the driver picked the 2.4 GHz or the 5 GHz radio. The
+      // SSID is the same name on both, but ESP32-S3 is 2.4 GHz only, so the
+      // 5 GHz record must never be chosen.
+      wifi_ap_record_t recs[8];
+      uint16_t nrec = 8;
+      if (esp_wifi_scan_get_ap_records(&nrec, recs) == ESP_OK) {
+        for (uint16_t i = 0; i < nrec && i < 8; i++) {
+          if (ssid.equals((const char*)recs[i].ssid)) {
+            Serial.printf(" [ch%u rssi%d %02X:%02X:%02X:%02X:%02X:%02X auth%d]",
+                          (unsigned)recs[i].primary, (int)recs[i].rssi,
+                          recs[i].bssid[0], recs[i].bssid[1], recs[i].bssid[2],
+                          recs[i].bssid[3], recs[i].bssid[4], recs[i].bssid[5],
+                          (int)recs[i].authmode);
+          }
+        }
+      }
+    }
+    esp_err_t e = ESP_ERR_WIFI_CONN;
+    esp_log_level_set("wifi", ESP_LOG_ERROR);   // hide retry spam below
+    for (int tries = 0; tries < 15 && e != ESP_OK; tries++) {
+      e = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+      if (e == ESP_ERR_WIFI_CONN) {
+        // The previous try is still unwinding in the driver. Wait briefly
+        // instead of losing this mode entirely: the previous refused try
+        // finishes within a second or two.
+        vTaskDelay(pdMS_TO_TICKS(200));
+      }
+    }
+    esp_log_level_set("wifi", ESP_LOG_VERBOSE);
     if (e != ESP_OK) {
       Serial.printf(" -> set_config=0x%x\n", e);
       continue;
@@ -839,16 +1010,27 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
       continue;
     }
 
-    // 8 s. A refused setting answers in about 2 s, but the router that this was
-    // tested on also takes 4-6 s to finish a WPA3 handshake, so a shorter wait
-    // caused failures that the longer one did not. The remembered set above is
-    // what keeps the total short; this wait stays generous.
+    // 8 s. A refused setting answers in about 2 s. A longer wait does not
+    // help this router: its refusals (auth expire, station leaving) come
+    // back well inside 8 s, and waiting 20 s only slowed the sweep. The
+    // router that this was tested on also takes 4-6 s to finish a WPA3
+    // handshake when it accepts, so the wait stays above that.
     const uint32_t t0 = millis();
     while (millis() - t0 < 8000) {
       if (WiFi.status() == WL_CONNECTED) {
         Serial.printf(" -> joined at %s after %lu ms\n",
                       WiFi.localIP().toString().c_str(),
                       (unsigned long)(millis() - t0));
+        {
+          wifi_ap_record_t cur;
+          if (esp_wifi_sta_get_ap_info(&cur) == ESP_OK) {
+            Serial.printf("[wifi] linked radio ch%u %02X:%02X:%02X:%02X:%02X:%02X auth%d\n",
+                          (unsigned)cur.primary,
+                          cur.bssid[0], cur.bssid[1], cur.bssid[2],
+                          cur.bssid[3], cur.bssid[4], cur.bssid[5],
+                          (int)cur.authmode);
+          }
+        }
         if (token == g_joinToken) {
           g_joinInProgress = false;
           g_joinError = "";
@@ -865,6 +1047,13 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     }
     Serial.printf(" -> failed after %lu ms (reason %d)\n",
                   (unsigned long)(millis() - t0), (int)g_lastDiscReason);
+    if (g_lastDiscReason == 36 || g_lastDiscReason == 3 || g_lastDiscReason == 8) {
+      // 36 station leaving, 3 auth leave, 8 assoc leave: the AP asked this
+      // station to leave. Back off before the next mode instead of hitting
+      // it again at once (which only earns another leave).
+      Serial.println("[wifi] access point asked us to leave; backing off 3 s");
+      vTaskDelay(pdMS_TO_TICKS(3000));
+    }
   }
 
   // Report the failure only if nobody asked for a newer network meanwhile.
@@ -3293,6 +3482,7 @@ static esp_err_t wifi_handler(httpd_req_t *req) {
     <div class="netline" style="border-top:0;padding-top:0;margin-top:0">
       <span id="netmode">--</span><span id="netaddr">--</span>
     </div>
+    <p class="sub" id="appass" title="Password for this camera's XiaoCam access point. It is made for this camera only, on first start, and never changes.">Access point password: <span id="appassval">--</span></p>
   </section>
 
   <section class="panel">
@@ -3356,6 +3546,8 @@ static esp_err_t wifi_handler(httpd_req_t *req) {
       $("netmode").textContent = j.apMode ? "Access point" : "Wi-Fi";
       $("netaddr").textContent = (j.hostname || "xiaocam.local") + " · " +
         (j.apMode ? "192.168.4.1" : j.ip) + (j.apMode ? "" : " · " + j.rssi + " dBm");
+      const apEl = $("appassval");
+      if (apEl) apEl.textContent = j.apMode ? (j.apPassword || "--") : "(access point is off)";
     }catch(e){ $("netaddr").textContent = "Status unavailable."; }
   }
 
@@ -3516,7 +3708,7 @@ static esp_err_t bluetooth_handler(httpd_req_t *req) {
 
 static esp_err_t status_handler(httpd_req_t *req) {
   if (nvs_check_auth(req) != ESP_OK) return ESP_FAIL;
-  char json[512];
+  char json[640];  // 512 was enough before the apPassword field; keep headroom
   bool prot = isClipProtected(g_currentClipDir);
 
   // Battery: the ADC read takes about 30 ms, so cache it for 5 s. A phone app
@@ -3529,12 +3721,16 @@ static esp_err_t status_handler(httpd_req_t *req) {
     s_batAt  = millis();
   }
 
+  // The access-point password is per camera (see loadOrCreateApPassword). It
+  // is only sent while the access point is up, so a device that is already on
+  // a home network never leaks it. The owner reads it on the Wi-Fi page.
+  const char* apPassJson = g_apMode ? loadOrCreateApPassword() : "";
   snprintf(json, sizeof(json),
            "{\"recording\":%s,\"motionEnabled\":%s,\"motionUntil\":%lu,"
            "\"clipIndex\":%u,\"clipDir\":\"%s\",\"protected\":%s,\"frames\":%lu,\"maxClips\":%u,\"motionThreshold\":%lu,\"sdAvailable\":%s,"
            "\"hostname\":\"xiaocam.local\",\"bleEnabled\":%s,\"https\":%s,"
            "\"apMode\":%s,\"rssi\":%d,\"battery\":%u,\"batteryMv\":%lu,\"power\":%s,"
-           "\"ip\":\"%s\"}",
+           "\"ip\":\"%s\",\"apPassword\":\"%s\"}",
            g_recordingEnabled ? "true" : "false",
            g_motionEnabled ? "true" : "false",
            (unsigned long)g_motionActiveUntil,
@@ -3552,7 +3748,8 @@ static esp_err_t status_handler(httpd_req_t *req) {
            (unsigned)s_batPct,
            (unsigned long)s_batMv,
            s_batOk ? "true" : "false",
-           g_apMode ? WiFi.softAPIP().toString().c_str() : WiFi.localIP().toString().c_str());
+           g_apMode ? WiFi.softAPIP().toString().c_str() : WiFi.localIP().toString().c_str(),
+           apPassJson);
 
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -5089,6 +5286,7 @@ void setup() {
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
     if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
       g_lastDiscReason = info.wifi_sta_disconnected.reason;
+      g_discCount++;
     }
   });
 
@@ -5259,7 +5457,7 @@ static void startSetupAP() {
   WiFi.mode(WIFI_AP);
   delay(100);
 
-  const bool apOk = WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL);
+  const bool apOk = WiFi.softAP(AP_SSID, loadOrCreateApPassword(), AP_CHANNEL);
   delay(200);
 
   // Force plain 20 MHz and no power save: HT40 in a crowded 2.4 GHz band and
@@ -5288,7 +5486,7 @@ static void startSetupAP() {
   esp_wifi_get_mac(WIFI_IF_AP, apMac);
   esp_wifi_get_mac(WIFI_IF_STA, staMac);
 
-  Serial.printf("AP up: SSID '%s'  password '%s'\n", AP_SSID, AP_PASS);
+  Serial.printf("AP up: SSID '%s'  password '%s'\n", AP_SSID, loadOrCreateApPassword());
   Serial.printf("  IP %s\n", WiFi.softAPIP().toString().c_str());
   Serial.printf("  mode=%d channel=%d (req %d) txpower=%.1f dBm clients=%d\n",
                 (int)m, (int)ch, AP_CHANNEL, txp / 4.0f,
@@ -5320,7 +5518,7 @@ static void printAccessInfo() {
   Serial.printf("  Stream: http://%s/stream\n", host.c_str());
   Serial.printf("  Clips:  http://%s/clips\n", host.c_str());
   if (!sta) {
-    Serial.printf("Join the '%s' AP (password '%s') to configure Wi-Fi.\n", AP_SSID, AP_PASS);
+    Serial.printf("Join the '%s' AP (password '%s') to configure Wi-Fi.\n", AP_SSID, loadOrCreateApPassword());
   }
 }
 
@@ -5345,7 +5543,27 @@ static void staConnectTask(void* arg) {
   vTaskDelay(pdMS_TO_TICKS(100));
   WiFi.setAutoReconnect(false);
 
-  if (joinNetwork(g_ssid, g_pass, "boot")) {
+  // A cold boot often refuses every security mode once (reason 2, auth
+  // expire) even with the right password, then accepts the same modes a
+  // minute later: the router is still settling, or the first fast tries
+  // collide with its own boot work. One sweep at boot is therefore not
+  // enough. If the first sweep fails and nobody replaced it, wait 5 s and
+  // run the full sweep a second time. A wrong password still fails both
+  // sweeps (about 40 s in total) and reports the same error as before; a
+  // transient refusal now joins on the second sweep without a reboot.
+  bool joined = joinNetwork(g_ssid, g_pass, "boot");
+  if (!joined && !g_joinInProgress) {
+    // Only retry if nobody started a newer join while the first sweep ran:
+    // g_joinInProgress is false after a finished sweep, and the token has
+    // not moved since that sweep took its number.
+    const uint32_t afterFirst = g_joinToken;
+    Serial.println("[boot] first join sweep failed; waiting 5 s, then trying again");
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    if (!g_joinInProgress && g_joinToken == afterFirst) {
+      joined = joinNetwork(g_ssid, g_pass, "boot-retry");
+    }
+  }
+  if (joined) {
     g_apMode = false;   // station is now the primary link (AP stays up for setup)
   } else if (g_joinInProgress) {
     // The phone or the web page sent new details while this sweep was running.

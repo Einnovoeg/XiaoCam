@@ -73,7 +73,7 @@ lens correction / downsize / mirror / flip / colour bar switches.
 
 **Network**
 
-- Starts its own access point `XiaoCam` (password `xiaocam123`) so it is always reachable
+- Starts its own access point `XiaoCam` so it is always reachable. Each camera makes its own random access-point password on first start (see Access point password below)
 - Wi-Fi scan and join from the `/setup` page; the network is saved in NVS
 - Answers at **http://xiaocam.local** on the local network (mDNS)
 - Falls back to the access point when the saved network cannot be joined
@@ -86,8 +86,7 @@ lens correction / downsize / mirror / flip / colour bar switches.
 - Credentials are compared in constant time
 - No certificate or private key is compiled into the firmware
 - Path checks block `../` traversal on `/file` and `/download`
-- Access point password is a fixed default: change it in the source before you
-  use the camera outside your own home
+- Access point password is generated per camera on first start and saved in NVS. There is no shared default. See Access point password below.
 
 **Camera detection**
 
@@ -181,13 +180,31 @@ pio run -t upload
 
 ### 4. First start
 
-1. The camera starts the access point **XiaoCam** (password `xiaocam123`).
+1. The camera starts the access point **XiaoCam**. Its password is random and made for this camera only. Read it as described in Access point password below, then join that network.
 2. Join that network from your phone or computer.
 3. Open **http://192.168.4.1** or **http://xiaocam.local**.
 4. Open **Setup**, pick your Wi-Fi network, enter the password, and press
    **Save and connect**. The camera restarts and joins your network.
 5. On the same Setup page, set a **Device login**. After that, the camera asks
    for it.
+
+### Access point password
+
+Each camera creates its own random 16-character access-point password on its
+first start and saves it in NVS. There is no fixed password in the firmware,
+so the source code does not tell a stranger how to join your camera. The
+password stays the same on every later boot unless the device storage is
+erased.
+
+Read it in any of these places:
+
+- Serial log at 115200 baud: boot prints `AP up: SSID 'XiaoCam' password '...'`.
+- Wi-Fi page (`/setup` or `/wifi`) under This camera: Access point password.
+- `/status` JSON field `apPassword`, sent only while the access point is up.
+
+If you forget it, erase the device storage (full reflash) and the camera
+makes a new one on the next start. Bluetooth setup does not need this
+password.
 
 To find the camera later, use `http://xiaocam.local` or look at the serial
 console (115200 baud) — the IP address is printed at boot.
@@ -378,7 +395,16 @@ This is an honest list. Please read it before you open an issue.
   those first, so a normal boot joins in about 2.5 seconds. On the test router
   one boot out of four still failed every attempt with reason 2 (auth expire)
   and joined later on its own, so a join can still take 20–40 seconds now and
-  then. Restarting the camera, or sending the details again from the app, fixes
+  then. Mitigations now in the firmware: a cold-boot second sweep (wait 5 s,
+  run the full sweep again), the setup AP moves onto the home channel before
+  joining (one radio cannot serve two channels), each mode pins the target
+  radio by channel and BSSID, WPA2/WPA3 transition mode is tried, and a
+  refused try that leaves the driver "connecting" is waited out before the
+  next mode. On the test router the boot join still failed on the runs of
+  2026-12-12 (reasons 2, 4, 8, 36) while the same password joins from the
+  phone at once, so this known issue is NOT closed: it is mitigated, not
+  fixed. A wrong password still fails every sweep.
+  Restarting the camera, or sending the details again from the app, fixes
   it. "Forget this network" also deletes the remembered settings.
 - **Most entries in the Bluetooth list show `(no name)`.** Many devices, and
   phones in particular, send only a changing address and no name, so the list
@@ -397,7 +423,7 @@ This is an honest list. Please read it before you open an issue.
 - **HTTP Basic auth over plain HTTP is not encrypted.** On an open network
   anyone who can watch the traffic can read the login. Add a certificate, or
   use the camera only on a network you trust.
-- The access point password `xiaocam123` is a fixed default.
+- The access point password is unique per camera. There is no fixed default in the source. See Access point password below.
 - **The microphone was not tested on hardware.** The PDM driver (GPIO41 data,
   GPIO42 clock) builds and the page works against a mock, but no recording has
   been made on a real board yet.
