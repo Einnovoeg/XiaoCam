@@ -395,17 +395,19 @@ This is an honest list. Please read it before you open an issue.
   those first, so a normal boot joins in about 2.5 seconds. On the test router
   one boot out of four still failed every attempt with reason 2 (auth expire)
   and joined later on its own, so a join can still take 20–40 seconds now and
-  then. Mitigations now in the firmware: a cold-boot second sweep (wait 5 s,
-  run the full sweep again), the setup AP moves onto the home channel before
-  joining (one radio cannot serve two channels), each mode pins the target
-  radio by channel and BSSID, WPA2/WPA3 transition mode is tried, and a
-  refused try that leaves the driver "connecting" is waited out before the
-  next mode. On the test router the boot join still failed on the runs of
-  2026-12-12 (reasons 2, 4, 8, 36) while the same password joins from the
-  phone at once, so this known issue is NOT closed: it is mitigated, not
-  fixed. A wrong password still fails every sweep.
-  Restarting the camera, or sending the details again from the app, fixes
-  it. "Forget this network" also deletes the remembered settings.
+  then. On 2026-12-12 several extra fixes were tried and measured on cold
+  boots: a second sweep after 5 s, moving the setup AP to the home channel,
+  pinning the radio by channel and BSSID, trying WPA2/WPA3 transition first,
+  and waiting out a refused try before the next mode. The board log showed no
+  gain from them (reasons 2, 4, 8, 36 stayed the same), so they were removed
+  again and the sweep is the simple version. 15 cold boots on 2026-12-14 with
+  this simple firmware joined 0 times: 14 failed every mode with reason 2 or 4,
+  and one boot stopped answering during the last try and stayed in access point
+  mode (the rest of the camera kept running). The same password joins from the
+  phone at once, so this known issue is NOT closed. A wrong password still
+  fails every sweep. Restarting the camera, or sending the details again from
+  the app, fixes it. "Forget this network" also deletes the remembered
+  settings.
 - **Most entries in the Bluetooth list show `(no name)`.** Many devices, and
   phones in particular, send only a changing address and no name, so the list
   shows the address and the signal strength. A few devices give a name
