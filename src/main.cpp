@@ -809,16 +809,153 @@ static void saveJoinGood() {
 // plain WPA2 attempt with AUTH_EXPIRE, and older WPA2 access points reject a
 // WPA3 attempt the same way, so one single mode cannot serve both.
 
-// What was tried and removed (2026-12-12). The cold-boot failure on the test
-// router was attacked with: a second sweep after 5 s, moving the setup AP to
-// the home channel, pinning the radio by BSSID and channel, trying WPA2/WPA3
-// transition first, a set_config retry loop and a 3 s backoff on leave
-// reasons. In repeated cold boots the camera still failed the same way (reasons
-// 2, 4, 8, 36), so none of it is kept: the sweep below is the simple version
-// that behaves the same on the bench, with less code to go wrong. The full
-// evidence is in the README known-issue section.
+// What was tried and removed (2026-12-12): a second sweep after 5 s, moving
+// the setup AP to the home channel, a set_config retry loop and a 3 s backoff
+// on leave reasons. In repeated cold boots the camera still failed the same
+// way (reasons 2, 4, 8, 36), so none of it is kept. The full evidence is in the
+// README known-issue section.
+
+// What changed in the cold-boot join (2026-12-15, from public bug reports and
+// the board log):
+//  - The join scans for every radio that carries the network name and tries
+//    each one. On the test network the strongest radio (channel 2, WPA2/WPA3
+//    mixed) refused every try with reason 2, while a weaker plain-WPA2 radio
+//    with the same name (channel 11) joined in 1-2 s. A radio with one clear
+//    security mode is tried before a mixed-mode one.
+//  - The setup AP is moved to the target radio's channel before each try. The
+//    ESP32-S3 has one radio; with the AP left on channel 6 the channel-11 join
+//    failed in 4 of 5 boots (reasons 4, 36, 0), and with both on the same
+//    channel 5 of 5 boots joined in the first run. Later boots still failed
+//    now and then when the weaker radio itself gave no answer or no DHCP
+//    address (see the README known-issue section).
+//  - Modem sleep stays off (the Arduino core turns it back on in its own
+//    station-start event), station bandwidth is HT20 (mdb-esp32-cashless
+//    issue #64) and Wi-Fi power is 8.5 dBm (arduino-esp32 issues #6767 and
+//    #8770). These settings alone did not fix the test network (reason 2
+//    stayed), but they are the values those reports found reliable.
+
+// One radio (access point) that carries the network name we want to join.
+struct JoinRadio {
+  uint8_t bssid[6];
+  uint8_t channel;
+  int8_t  rssi;
+  uint8_t auth;   // wifi_auth_mode_t reported by the scan
+  uint8_t bw;     // bandwidth reported by the scan (1 = HT20, 2 = HT40)
+};
+
+// Order in which radios are tried: a radio with one clear security mode (plain
+// WPA2 or plain WPA3) comes before a WPA2/WPA3 mixed-mode radio, because the
+// mixed mode has more ways to refuse a join. On the test network the mixed
+// channel-2 radio refused every try (reason 2), while the plain WPA2
+// channel-11 radio joined when it was tried first. Open and unknown types
+// come last.
+static uint8_t joinRadioRank(uint8_t auth) {
+  switch ((wifi_auth_mode_t)auth) {
+    case WIFI_AUTH_WPA2_PSK:
+    case WIFI_AUTH_WPA_WPA2_PSK:
+    case WIFI_AUTH_WPA3_PSK:      return 0;
+    case WIFI_AUTH_WPA2_WPA3_PSK: return 1;
+    default:                      return 2;
+  }
+}
+
+// Ask the radio which access points carry this name. A mesh, an extender or a
+// router with two 2.4 GHz radios can publish the same name from more than one
+// box. Returns the number of radios found, best first (clear security mode,
+// then strongest); 0 when the scan finds none (hidden name, scan failure).
+static uint8_t scanJoinRadios(const String &ssid, JoinRadio *out, uint8_t maxOut) {
+  if (maxOut == 0) return 0;
+  wifi_scan_config_t sc;
+  memset(&sc, 0, sizeof(sc));
+  sc.ssid = (uint8_t *)ssid.c_str();
+  sc.show_hidden = true;
+  sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+  // Dwell per channel. 60-150 ms missed the weaker radio on one boot, so the
+  // window is a little longer; the scan runs once before each join.
+  sc.scan_time.active.min = 100;
+  sc.scan_time.active.max = 250;
+  if (esp_wifi_scan_start(&sc, true) != ESP_OK) return 0;
+
+  uint16_t n = 0;
+  esp_wifi_scan_get_ap_num(&n);
+  if (n == 0) {
+    esp_wifi_clear_ap_list();
+    return 0;
+  }
+  if (n > 8) n = 8;   // the scan is filtered to one name; 8 is plenty
+  wifi_ap_record_t *recs = (wifi_ap_record_t *)malloc(n * sizeof(wifi_ap_record_t));
+  if (!recs) {
+    esp_wifi_clear_ap_list();
+    return 0;
+  }
+  if (esp_wifi_scan_get_ap_records(&n, recs) != ESP_OK) {
+    free(recs);
+    esp_wifi_clear_ap_list();
+    return 0;
+  }
+
+  uint8_t found = 0;
+  for (uint16_t i = 0; i < n && found < maxOut; i++) {
+    if (strncmp((const char *)recs[i].ssid, ssid.c_str(), 32) != 0) continue;
+    memcpy(out[found].bssid, recs[i].bssid, 6);
+    out[found].channel = recs[i].primary;
+    out[found].rssi = recs[i].rssi;
+    out[found].auth = (uint8_t)recs[i].authmode;
+    out[found].bw = (uint8_t)recs[i].bandwidth;
+    found++;
+  }
+  free(recs);
+  esp_wifi_clear_ap_list();
+
+  // Clear security mode first, then strongest first (simple bubble sort over
+  // at most a few entries).
+  for (uint8_t i = 0; i + 1 < found; i++) {
+    for (uint8_t j = 0; j + 1 < found - i; j++) {
+      const uint8_t ra = joinRadioRank(out[j].auth);
+      const uint8_t rb = joinRadioRank(out[j + 1].auth);
+      if (ra > rb || (ra == rb && out[j].rssi < out[j + 1].rssi)) {
+        JoinRadio tmp = out[j];
+        out[j] = out[j + 1];
+        out[j + 1] = tmp;
+      }
+    }
+  }
+  return found;
+}
+
+// Can a station setting connect to a radio whose scan security is `apAuth`?
+// Used to skip settings the radio cannot accept, so a wrong pair is not
+// waited on for 8 s. Unknown types return false and let the plain sweep try.
+static bool authFits(wifi_auth_mode_t apAuth, wifi_auth_mode_t staAuth) {
+  switch (apAuth) {
+    case WIFI_AUTH_OPEN:          return staAuth == WIFI_AUTH_OPEN;
+    case WIFI_AUTH_WPA3_PSK:      return staAuth == WIFI_AUTH_WPA3_PSK;
+    case WIFI_AUTH_WPA2_PSK:
+    case WIFI_AUTH_WPA_PSK:
+    case WIFI_AUTH_WPA_WPA2_PSK:  return staAuth == WIFI_AUTH_WPA2_PSK;
+    case WIFI_AUTH_WPA2_WPA3_PSK: return staAuth == WIFI_AUTH_WPA3_PSK ||
+                                         staAuth == WIFI_AUTH_WPA2_PSK;
+    default:                      return false;
+  }
+}
 static bool joinNetwork(const String &ssid, const String &pass, const char *tag) {
   if (ssid.length() == 0) return false;
+
+  // Radio settings from public bug reports, kept for reliability: the Arduino
+  // core's station-start handler turns modem sleep back on by default
+  // (WiFiGeneric.cpp: WIFI_PS_MIN_MODEM), and the default 19.5 dBm transmit
+  // power is reported too hot for the XIAO's small antenna when the router is
+  // near. setup() also sets these; they are repeated here because a join can
+  // start from /connect or Bluetooth later. See the block above for what
+  // actually fixed the test network.
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  // 20 MHz on the station too. The ESP32-S3 station defaults to HT40, and the
+  // OpenWrt/Ubiquiti router report (mdb-esp32-cashless issue #64) shows routers
+  // dropping ESP32-S3 auth frames on a 40 MHz 2.4 GHz channel. HT20 matches the
+  // setup AP and works with every router.
+  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
 
   struct Attempt {
     wifi_auth_mode_t auth;
@@ -855,15 +992,14 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
                   (unsigned)knownCount);
   }
 
-  for (uint8_t k = 0; k < count; k++) {
-    const Attempt &a = attempts[order[k]];
-    // An open network is only tried when no password was given, and a password
-    // is never sent to an open network.
-    if (a.auth == WIFI_AUTH_OPEN && pass.length() > 0) continue;
-
+  // One connect try with one setting, optionally tied to one radio (channel
+  // and BSSID). Returns true when joined; sets `replaced` when a newer request
+  // took over meanwhile.
+  bool replaced = false;
+  auto trySetting = [&](const Attempt &a, uint8_t modeIndex, const JoinRadio *pin) -> bool {
     // A newer request replaced this one: stop here and leave the state to it.
     if (token != g_joinToken) {
-      Serial.println("[wifi] sweep replaced by a newer request");
+      replaced = true;
       return false;
     }
 
@@ -874,6 +1010,17 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(200));
 
+    // The ESP32-S3 has one radio for both the setup AP and the station. In
+    // AP+STA mode it can only be on one channel at a time, so put the setup
+    // AP on the same channel as the radio we are about to join. Without this
+    // the station has to hop between the setup AP channel (6) and the target
+    // channel for every auth and assoc frame, and replies were missed
+    // (reasons 4, 36, 0). The setup AP is still there on the new channel.
+    if (pin) {
+      esp_wifi_set_channel(pin->channel, WIFI_SECOND_CHAN_NONE);
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
     wifi_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     strncpy((char *)cfg.sta.ssid, ssid.c_str(), sizeof(cfg.sta.ssid) - 1);
@@ -882,23 +1029,34 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
     cfg.sta.pmf_cfg.capable = true;
     cfg.sta.pmf_cfg.required = a.pmfRequired;
     cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;   // accept both SAE hash methods
-
-    Serial.printf("[wifi] trying '%s' as %s", ssid.c_str(), a.label);
+    if (pin) {
+      cfg.sta.channel = pin->channel;
+      memcpy(cfg.sta.bssid, pin->bssid, 6);
+      cfg.sta.bssid_set = true;
+      Serial.printf("[wifi] trying '%s' as %s at %02X:%02X:%02X:%02X:%02X:%02X ch%u",
+                    ssid.c_str(), a.label,
+                    pin->bssid[0], pin->bssid[1], pin->bssid[2],
+                    pin->bssid[3], pin->bssid[4], pin->bssid[5],
+                    (unsigned)pin->channel);
+    } else {
+      Serial.printf("[wifi] trying '%s' as %s", ssid.c_str(), a.label);
+    }
     esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     if (e != ESP_OK) {
       Serial.printf(" -> set_config=0x%x\n", e);
-      continue;
+      return false;
     }
     e = esp_wifi_connect();
     if (e != ESP_OK) {
       Serial.printf(" -> connect=0x%x\n", e);
-      continue;
+      return false;
     }
 
-    // 8 s. A refused setting answers in about 2 s, but the router that this was
-    // tested on also takes 4-6 s to finish a WPA3 handshake, so a shorter wait
-    // caused failures that the longer one did not. The remembered set above is
-    // what keeps the total short; this wait stays generous.
+    // 8 s for the radio exchange (auth, association, address). A refused
+    // setting answers in about 2 s, but the router that this was tested on
+    // also takes 4-6 s to finish a WPA3 handshake, so a shorter wait caused
+    // failures that the longer one did not. A try that is still associated but
+    // has no address at 8 s is cut and retried once (see the loop below).
     const uint32_t t0 = millis();
     while (millis() - t0 < 8000) {
       if (WiFi.status() == WL_CONNECTED) {
@@ -908,19 +1066,114 @@ static bool joinNetwork(const String &ssid, const String &pass, const char *tag)
         if (token == g_joinToken) {
           g_joinInProgress = false;
           g_joinError = "";
-          if (!(g_joinGood & (1u << order[k]))) {   // new setting learned
-            g_joinGood |= (uint8_t)(1u << order[k]);
+          if (!(g_joinGood & (1u << modeIndex))) {   // new setting learned
+            g_joinGood |= (uint8_t)(1u << modeIndex);
             saveJoinGood();
           }
         }
         startMdns();   // the name works on a real network
         return true;
       }
-      if (token != g_joinToken) return false;   // replaced while waiting
+      if (token != g_joinToken) {   // replaced while waiting
+        replaced = true;
+        return false;
+      }
       vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      // Extra detail for a silent try: status says what the Arduino layer
+      // thinks, linked says whether the driver is associated already.
+      wifi_ap_record_t info;
+      const bool linked = (esp_wifi_sta_get_ap_info(&info) == ESP_OK);
+      Serial.printf(" [status=%d linked=%d]", (int)WiFi.status(), linked ? 1 : 0);
     }
     Serial.printf(" -> failed after %lu ms (reason %d)\n",
                   (unsigned long)(millis() - t0), (int)g_lastDiscReason);
+    return false;
+  };
+
+  // Find every radio that carries this name, best first (clear security mode,
+  // then strongest), and try each one. The strongest radio is not always the
+  // one that accepts the join: on the test network it answered every try with
+  // reason 2 while a second radio with the same name joined in 1-2 s. The scan
+  // result also says which security modes each radio can accept, so a wrong
+  // pair is skipped, not waited out.
+  JoinRadio radios[4];
+  const uint8_t radioCount = scanJoinRadios(ssid, radios, 4);
+  uint8_t bestRank = 0;
+  if (radioCount) {
+    uint8_t fits[4][sizeof(attempts) / sizeof(attempts[0])];
+    uint8_t fitsCount[4] = {0};
+    for (uint8_t t = 0; t < radioCount; t++) {
+      Serial.printf("[wifi] radio %u: %02X:%02X:%02X:%02X:%02X:%02X ch%u rssi %d auth %u bw %u\n",
+                    (unsigned)(t + 1),
+                    radios[t].bssid[0], radios[t].bssid[1], radios[t].bssid[2],
+                    radios[t].bssid[3], radios[t].bssid[4], radios[t].bssid[5],
+                    (unsigned)radios[t].channel, (int)radios[t].rssi,
+                    (unsigned)radios[t].auth, (unsigned)radios[t].bw);
+      for (uint8_t k = 0; k < count; k++) {
+        const Attempt &a = attempts[order[k]];
+        // A password is never sent to an open network.
+        if (a.auth == WIFI_AUTH_OPEN && pass.length() > 0) continue;
+        if (!authFits((wifi_auth_mode_t)radios[t].auth, a.auth)) continue;
+        fits[t][fitsCount[t]++] = order[k];
+      }
+      if (fitsCount[t] > bestRank) bestRank = fitsCount[t];
+    }
+    // Best setting of each radio first (best radio first), then the next
+    // setting, so a silent radio costs one try instead of four before the next
+    // radio gets its turn. The best pair gets a second try when the first try
+    // ended with no answer (reason 0), an expired association (reason 4), or
+    // our own disconnect after a stalled try (reason 8): those are transient,
+    // and the same pair joined in 1-2 s on the next boot. A clear refusal
+    // (reason 2, 15, 202, 210) is not retried.
+    for (uint8_t rank = 0; rank < bestRank; rank++) {
+      for (uint8_t t = 0; t < radioCount; t++) {
+        if (rank >= fitsCount[t]) continue;
+        const uint8_t modeIndex = fits[t][rank];
+        const uint8_t tryCount = (rank == 0 && t == 0) ? 2 : 1;
+        for (uint8_t n = 0; n < tryCount; n++) {
+          if (trySetting(attempts[modeIndex], modeIndex, &radios[t])) return true;
+          if (replaced) {
+            Serial.println("[wifi] sweep replaced by a newer request");
+            return false;
+          }
+          // Reason 8 is our own disconnect after a stalled try (no address),
+          // so it is as transient as reason 0 or 4.
+          if (n + 1 < tryCount && g_lastDiscReason != 0 &&
+              g_lastDiscReason != 4 && g_lastDiscReason != 8) break;
+        }
+      }
+    }
+    // Every setting these radios accept was tried. A plain sweep now would
+    // only repeat the same radios and modes, so go straight to the failure.
+    if (bestRank > 0) {
+      if (token == g_joinToken) {
+        // The remembered set is kept on purpose. This router sometimes answers
+        // "auth expire" to a setting that worked a minute ago, and clearing the
+        // set would then throw away what the camera had learned.
+        g_joinInProgress = false;
+        g_joinError = String("Could not join '") + ssid + "' (reason " + String((int)g_lastDiscReason) + ")";
+        Serial.printf("[%s] %s\n", tag, g_joinError.c_str());
+      }
+      return false;
+    }
+  }
+
+  // No radio list (hidden name, scan failed) or a security type the scan list
+  // does not cover: the plain sweep in remembered order, with the driver
+  // choosing the radio.
+  for (uint8_t k = 0; k < count; k++) {
+    const uint8_t modeIndex = order[k];
+    const Attempt &a = attempts[modeIndex];
+    // An open network is only tried when no password was given, and a password
+    // is never sent to an open network.
+    if (a.auth == WIFI_AUTH_OPEN && pass.length() > 0) continue;
+    if (trySetting(a, modeIndex, nullptr)) return true;
+    if (replaced) {
+      Serial.println("[wifi] sweep replaced by a newer request");
+      return false;
+    }
   }
 
   // Report the failure only if nobody asked for a newer network meanwhile.
@@ -5171,6 +5424,19 @@ void setup() {
   // did not exist for the first ~26 seconds after power-on.)
   startSetupAP();
 
+  // Keep the radio in the state that joins reliably:
+  // 1) No modem sleep. The Arduino core's station-start event handler sets
+  //    esp_wifi_set_ps(WiFi.getSleep()) when STA comes up (in AP+STA mode),
+  //    and the core default is WIFI_PS_MIN_MODEM. That runs during the join
+  //    and let auth replies time out. setSleep(false) makes the core's own
+  //    handler keep WIFI_PS_NONE.
+  // 2) 8.5 dBm transmit power (WIFI_POWER_8_5dBm). Many ESP32-S3 and XIAO
+  //    ESP32-S3 reports show AUTH_EXPIRE (reason 2) and ASSOC_EXPIRE
+  //    (reason 4) at the default 19.5 dBm near a router, fixed by lowering
+  //    the power (arduino-esp32 issue #6767, XIAO ESP32-S3 issue #8770).
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+
   // Load BLE enabled setting from NVS early so it controls whether BLE starts
   {
     Preferences prefs;
@@ -5408,6 +5674,9 @@ static void staConnectTask(void* arg) {
   WiFi.mode(WIFI_AP_STA);
   vTaskDelay(pdMS_TO_TICKS(100));
   WiFi.setAutoReconnect(false);
+  WiFi.setSleep(false);
+  Serial.printf("[wifi] join radio: sleep=%d, max tx power %.1f dBm\n",
+                (int)WiFi.getSleep(), (int)WiFi.getTxPower() / 4.0f);
 
   // One sweep at boot, then stop and stay reachable on the setup AP. A second
   // sweep after 5 s was tried and removed: in repeated cold boots it did not

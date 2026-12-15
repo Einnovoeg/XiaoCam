@@ -386,28 +386,43 @@ This is an honest list. Please read it before you open an issue.
   the app makes (same service, same writes, same order). The app now also asks
   for a 185-byte packet before it looks for the service, so a long Wi-Fi
   password fits in one write, but that change has not been tried on a phone.
-- **A Wi-Fi join can take up to about 40 seconds.** The camera tries WPA3 with
-  protected frames, WPA3 without, then WPA2, with 8 seconds for each. A WPA2
-  network therefore takes two attempt lengths before it connects. The app shows
-  "joining" during this time.
-- **The router can still refuse a join for no clear reason.** The camera now
-  remembers every security setting that has joined the network before and tries
-  those first, so a normal boot joins in about 2.5 seconds. On the test router
-  one boot out of four still failed every attempt with reason 2 (auth expire)
-  and joined later on its own, so a join can still take 20–40 seconds now and
-  then. On 2026-12-12 several extra fixes were tried and measured on cold
-  boots: a second sweep after 5 s, moving the setup AP to the home channel,
-  pinning the radio by channel and BSSID, trying WPA2/WPA3 transition first,
-  and waiting out a refused try before the next mode. The board log showed no
-  gain from them (reasons 2, 4, 8, 36 stayed the same), so they were removed
-  again and the sweep is the simple version. 15 cold boots on 2026-12-14 with
-  this simple firmware joined 0 times: 14 failed every mode with reason 2 or 4,
-  and one boot stopped answering during the last try and stayed in access point
-  mode (the rest of the camera kept running). The same password joins from the
-  phone at once, so this known issue is NOT closed. A wrong password still
-  fails every sweep. Restarting the camera, or sending the details again from
-  the app, fixes it. "Forget this network" also deletes the remembered
-  settings.
+- **A Wi-Fi join takes about 11 seconds when it works, and about a minute when
+  it fails.** At boot the camera scans for every radio that carries the saved
+  network name (about 8 seconds), works out which security settings each radio
+  accepts, and tries the best setting of each radio first, with 8 seconds for
+  each try. The best pair gets a second try when the first try got no clear
+  refusal (reasons 0, 4 or 8). A failed sweep ends in access point mode. The
+  app shows "joining" during this time. The camera also remembers every
+  security setting that has joined before and tries those first.
+- **One 2.4 GHz radio can refuse the camera while another radio with the same
+  name accepts it.** On the test network two boxes publish the same name: a
+  main router on channel 2 (WPA2/WPA3 mixed, strongest at about -42 dBm) and an
+  extender on channel 11 (plain WPA2, about -60 dBm). The main router answered
+  every setting with reason 2 (auth expire) or reason 4 (association expire);
+  the extender joined in 1-2 seconds. The old code always picked the strongest
+  radio, so all 15 cold boots on 2026-12-14 failed. Since 2026-12-15 the camera
+  scans for all radios with the name, puts plain WPA2/WPA3 before WPA2/WPA3
+  mixed, tries the best setting of each radio first, and moves its setup access
+  point to the target radio's channel before each pinned try. Measured on
+  2026-12-15 with this logic: 22 cold boots, 13 joined, 9 failed. Every join
+  went through the channel-11 extender, in about 11 seconds from power-on (one
+  took 17 s); no boot ever joined the channel-2 router. The extender joined
+  5 of 5 boots in the first run and 3 of 3 in another run, then later runs
+  failed more often: reason 0 (no answer), reason 4, reason 201 (network not
+  found), or the camera associated to the extender but got no address within
+  8 to 25 seconds. So the remaining failures come from the extender and its
+  link, not from the attempt order. A public report says ESP32-S3 auth frames
+  can be dropped by OpenWrt and Ubiquiti routers unless 2.4 GHz legacy 11b
+  rates are allowed, the channel width is 20 MHz, and the network is WPA2-PSK
+  only (nodestark/mdb-esp32-cashless issue 64). A camera-side try to turn off
+  11b rates was rejected by the driver after Wi-Fi start, so the fix for the
+  main router is on the router: for OpenWrt 2.4 GHz set `htmode='HT20'`,
+  `legacy_rates='1'`, `encryption='psk2+ccmp'` and `ieee80211w='0'`, then
+  reload Wi-Fi. A wrong password still fails every try. This known issue is
+  NOT closed: the camera is reliable only when a compatible radio answers
+  both the join and DHCP. If every boot fails, power-cycle the router or
+  extender, restart the camera, or send the details again from the app.
+  "Forget this network" also deletes the remembered settings.
 - **Most entries in the Bluetooth list show `(no name)`.** Many devices, and
   phones in particular, send only a changing address and no name, so the list
   shows the address and the signal strength. A few devices give a name
